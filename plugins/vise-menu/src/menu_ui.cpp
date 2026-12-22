@@ -4116,7 +4116,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
     // Live toast notification pill (bottom-center, smooth fade-out).
     draw_toast(dl, screen_w, screen_h, f_body, toast_copy, toast_rem, pal, hud_scale, fb);
-    if (false && hud.save_warning != SaveWarning::none) {     //This is the story save warning message// re-enable it anytime by removing false &&
+    if (hud.save_warning != SaveWarning::none) {
         auto warning_palette = pal;
         warning_palette.accent = IM_COL32(255, 180, 62, 255);
         // Save-safety wording stays built in: locale packs must not be able to
