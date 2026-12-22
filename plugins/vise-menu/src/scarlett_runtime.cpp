@@ -1237,6 +1237,112 @@ uintptr_t find_current_script_program(uintptr_t base, int32_t& out_slot) noexcep
     return prog;
 }
 
+void diagnose_tls_programs(uintptr_t base) noexcept {
+    char line[256]{};
+
+    OutputDebugStringA("\n[VISE TLS DIAG] Begin ped-token scan\n");
+
+    constexpr uint32_t kRecStride = 136u;
+
+    struct TypeRangeEntry {
+        uintptr_t mod;
+        uint64_t reserved;
+        uint32_t base_token;
+        uint32_t end_token;
+    };
+    static_assert(sizeof(TypeRangeEntry) == 24u);
+
+    for (int32_t slot = 0; slot < 128; ++slot) {
+        const uintptr_t blk = read_tls_block(slot);
+        if (blk == 0u) {
+            continue;
+        }
+
+        const uintptr_t prog = program_via_tls_slot(base, slot);
+        if (prog == 0u) {
+            continue;
+        }
+
+        uint32_t count = 0u;
+        uintptr_t tab = 0u;
+
+        if (!safe_read(prog + 0x144u, count) ||
+            !safe_read(prog + 0x148u, tab) ||
+            count == 0u || count > 64u || tab < 0x10000u) {
+            continue;
+        }
+
+        uint32_t total_records = 0u;
+        bool found = false;
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            TypeRangeEntry e{};
+
+            if (!safe_read_bytes(
+                    tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
+                    &e, sizeof(e))) {
+                continue;
+            }
+
+            if (e.mod < 0x10000u || e.end_token <= e.base_token ||
+                (e.end_token - e.base_token) > 200000u) {
+                continue;
+            }
+
+            uintptr_t recs = 0u;
+            if (!safe_read(e.mod + 0x30u, recs) || recs < 0x10000u) {
+                continue;
+            }
+
+            const uint32_t record_count = e.end_token - e.base_token;
+            total_records += record_count;
+
+            for (uint32_t t = 0u; t < record_count; ++t) {
+                uint64_t hash = 0u;
+                const uintptr_t address =
+                    recs + static_cast<uintptr_t>(t) * kRecStride + 0x10u;
+
+                if (!safe_read(address, hash)) {
+                    break;
+                }
+
+                if (hash == kPedTaskTypeHash) {
+                    std::snprintf(
+                        line, sizeof(line),
+                        "[VISE TLS DIAG] PED FOUND slot=%d prog=0x%llX token=%u range=%u records=%u\n",
+                        slot,
+                        static_cast<unsigned long long>(prog),
+                        e.base_token + t,
+                        i,
+                        total_records);
+
+                    OutputDebugStringA(line);
+                    found = true;
+                    break;
+                }
+            }
+
+            if (found) {
+                break;
+            }
+        }
+
+        if (!found) {
+            std::snprintf(
+                line, sizeof(line),
+                "[VISE TLS DIAG] no PED slot=%d prog=0x%llX ranges=%u records=%u\n",
+                slot,
+                static_cast<unsigned long long>(prog),
+                count,
+                total_records);
+
+            OutputDebugStringA(line);
+        }
+    }
+
+    OutputDebugStringA("[VISE TLS DIAG] End ped-token scan\n");
+}
+
 uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcept {
     if (handle == 0u) {
         return 0u;
@@ -3928,9 +4034,10 @@ uint32_t find_script_task_token_diag(uintptr_t base,
     }
 
     constexpr uint32_t kRecStride = 136u;
-    constexpr uint32_t kBatchCount = 64u;
+    constexpr uint32_t kBatchCount = 8u;
     static std::array<uint8_t, kBatchCount * kRecStride> buf{};
     uint32_t batches = 0u;
+    bool scan_incomplete = false;
     const uint32_t range_limit = std::min<uint32_t>(count, 64u);
 
     for (uint32_t i = s_cursor.range_index; i < range_limit; ++i) {
@@ -3943,16 +4050,26 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         static_assert(sizeof(TypeRangeEntry) == 24u);
 
         TypeRangeEntry e{};
-        if (!safe_read_bytes_cached(tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
-                                    &e, sizeof(e), region_cache) ||
-            e.mod < 0x10000u || e.end_token <= e.base_token ||
+        if (!safe_read_bytes(tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
+                     &e, sizeof(e))) {
+            scan_incomplete = true;
+            s_cursor.token_valid = false;
+             continue;
+        }
+
+        if (e.mod < 0x10000u || e.end_token <= e.base_token ||
             (e.end_token - e.base_token) > 200000u) {
+           s_cursor.token_valid = false;
+           continue;
+        }
+        uintptr_t recs = 0u;
+        if (!safe_read_bytes(e.mod + 0x30u, &recs, sizeof(recs))) {
+            scan_incomplete = true;
             s_cursor.token_valid = false;
             continue;
         }
-        uintptr_t recs = 0u;
-        if (!safe_read_bytes_cached(e.mod + 0x30u, &recs, sizeof(recs), region_cache) ||
-            recs < 0x10000u) {
+
+        if (recs < 0x10000u) {
             s_cursor.token_valid = false;
             continue;
         }
@@ -3972,8 +4089,30 @@ uint32_t find_script_task_token_diag(uintptr_t base,
             const uint32_t n = std::min<uint32_t>(kBatchCount, e.end_token - first);
             const uintptr_t blk =
                 recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
-            if (!safe_read_bytes_cached(blk, buf.data(), static_cast<size_t>(n) * kRecStride, region_cache)) {
-                break;
+            if (!safe_read_bytes(blk, buf.data(), static_cast<size_t>(n) * kRecStride)) {
+                scan_incomplete = true;
+
+                // Fall back to individual hash reads for this batch.
+                 for (uint32_t t = 0u; t < n; ++t) {
+                     uint64_t h = 0u;
+                    const uintptr_t hash_addr =
+                        recs + static_cast<uintptr_t>(first + t - e.base_token) *
+                                   static_cast<uintptr_t>(kRecStride) + 0x10u;
+
+                    if (!safe_read(hash_addr, h)) {
+                        continue;
+                    }
+
+                    if (h == type_hash) {
+                        const uint32_t found = first + t;
+                        s_cache.insert(prog, tab, count, type_hash, found);
+                        s_cursor = {};
+                        s_absent = {};
+                        return found;
+                    }
+                }
+
+                continue;
             }
             for (uint32_t t = 0u; t < n; ++t) {
                 uint64_t h = 0u;
@@ -3991,9 +4130,11 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         s_cursor.range_index = i + 1u;
     }
     s_cursor = {};
-    s_absent = AbsentScan{prog, tab, count, type_hash, true};
+    if (!scan_incomplete) {
+        s_absent = AbsentScan{prog, tab, count, type_hash, true};
+    }
     return 0u;
-}
+    }
 
 constexpr uintptr_t kSharedRuntimeProgramBases[] = {0x550000000ull, 0x548000000ull};
 
@@ -4538,8 +4679,14 @@ bool submit_ped_create_task(const natives::Invoker& inv,
     const uint32_t ped_token =
         resolve_task_token_or_lender(base, kPedTaskTypeHash, slot, prog, ranges, lender);
     if (ped_token == 0u) {
-        format_no_token_reason(out_reason, slot, prog, ranges);
-        return false;
+        static bool diagnosed = false;
+        if (!diagnosed) {
+            diagnosed = true;
+            diagnose_tls_programs(base);
+        }
+
+         format_no_token_reason(out_reason, slot, prog, ranges);
+         return false;
     }
 
     // PED::_CREATE_PED_OUTFIT_VARIANT (0x84FAC91ED5FE7B56, 14 cells):

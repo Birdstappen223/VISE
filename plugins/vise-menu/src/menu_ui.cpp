@@ -1824,7 +1824,7 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
 
     const float x0 = snap_px((screen_w - pill_w) * 0.5f);
     const float margin = std::clamp(0.055f * screen_h, 32.0f, 64.0f);
-    const float y0 = snap_px(top ? margin : screen_h - margin - pill_h);
+    const float y0 = snap_px(top ? 8.0f : screen_h - margin - pill_h);
     const float y1 = y0 + pill_h;
     const float x1 = x0 + pill_w;
 
@@ -4116,7 +4116,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
 
     // Live toast notification pill (bottom-center, smooth fade-out).
     draw_toast(dl, screen_w, screen_h, f_body, toast_copy, toast_rem, pal, hud_scale, fb);
-    if (hud.save_warning != SaveWarning::none) {
+    if (false && hud.save_warning != SaveWarning::none) {     //This is the story save warning message// re-enable it anytime by removing false &&
         auto warning_palette = pal;
         warning_palette.accent = IM_COL32(255, 180, 62, 255);
         // Save-safety wording stays built in: locale packs must not be able to

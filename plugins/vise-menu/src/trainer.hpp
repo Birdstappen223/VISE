@@ -682,6 +682,10 @@ public:
     void spawn_bodyguard_by_hash(uint64_t model_hash64, const std::string& label,
                                  vise::NativeHandle source_outfit_ped = {});
     void spawn_bodyguard_by_name(const std::string& raw_input);
+    void begin_npc_spawn_on_tick(vise::NativeHandle ped, uint64_t model_hash64,
+                                 const std::string& label);
+    void spawn_npc_by_hash(uint64_t model_hash64, const std::string& label);
+    void spawn_npc_by_name(const std::string& raw_input);
     void delete_nearby_npc(std::size_t idx);
     void refresh_live_ped_models();
     void validate_ped_category(std::size_t category_idx);
@@ -992,13 +996,35 @@ private:
         WaitingSpawnTask,
     };
 
-    struct AsyncBodyguardSpawn {
+       struct AsyncBodyguardSpawn {
         BodyguardSpawnPhase phase = BodyguardSpawnPhase::Idle;
         uint64_t model_hash = 0u;
         std::string label;
         vise::Vec3 spawn_pos{};
         float spawn_heading = 0.0f;
         vise::NativeHandle source_outfit_ped{};
+        scarlett::AsyncEntityTask spawn_task{};
+        double elapsed_sec = 0.0;
+        double poll_timer_sec = 0.0;
+    };
+
+    struct TrackedNpc {
+        vise::NativeHandle handle{};
+        std::string label;
+    };
+
+    enum class NpcSpawnPhase {
+        Idle,
+        WaitingModel,
+        WaitingSpawnTask,
+    };
+
+    struct AsyncNpcSpawn {
+        NpcSpawnPhase phase = NpcSpawnPhase::Idle;
+        uint64_t model_hash = 0u;
+        std::string label;
+        vise::Vec3 spawn_pos{};
+        float spawn_heading = 0.0f;
         scarlett::AsyncEntityTask spawn_task{};
         double elapsed_sec = 0.0;
         double poll_timer_sec = 0.0;
@@ -1191,6 +1217,7 @@ private:
         OutfitStripPhase phase = OutfitStripPhase::Idle;
         uint32_t collection = kInvalidOutfitCollection;
         vise::NativeHandle ped{};
+        bool target_is_spawned_npc = false;
         uint64_t request_lo = 0u;
         uint32_t request_hi = 0u;
         double elapsed_sec = 0.0;
@@ -1379,6 +1406,14 @@ private:
     void prune_invalid_bodyguards();
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
+    void prune_invalid_spawned_npcs();
+    void delete_spawned_npc(std::size_t idx);
+    MenuPage build_spawned_npc_page(std::size_t idx);
+    MenuPage build_spawned_npc_outfit_page(std::size_t idx);
+    void remove_spawned_npc_wardrobe_tag(std::size_t idx, uint32_t tag_hash,
+                                         const std::string& label = {});
+    void delete_all_spawned_npcs();
+    void advance_npc_spawn(vise::NativeHandle ped, double dt);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
     void advance_tracker_strip_jobs(double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
@@ -1578,6 +1613,11 @@ private:
     MenuPage build_model_changer_page();
     MenuPage build_model_quick_picks_page();
     MenuPage build_model_all_page();
+    MenuPage build_npc_spawn_quick_picks_page();
+    MenuPage build_npc_spawn_all_page();
+    MenuPage build_npc_spawn_category_page(std::size_t category_idx);
+    MenuPage build_spawned_npcs_page();
+    MenuPage build_npc_spawn_categories_page();
     MenuPage build_model_category_page(std::size_t category_idx);
     MenuPage build_model_nearby_page();
     MenuPage build_model_nearby_action_page(std::size_t idx);
@@ -1873,6 +1913,7 @@ private:
     vise::NativeHandle last_spawned_veh_{};
     vise::NativeHandle diag_last_veh_{};
     std::vector<TrackedBodyguard> bodyguards_;
+    std::vector<TrackedNpc> spawned_npcs_;
     std::size_t bodyguard_model_cursor_ = 0u;
     std::atomic<std::size_t> bodyguard_count_cached_{0u};
     std::atomic<uint32_t> law_pursuers_cached_{0u};
@@ -1893,6 +1934,7 @@ private:
     AsyncObjectSpawn pending_obj_spawn_{};
     AsyncPedMorph pending_ped_morph_{};
     AsyncBodyguardSpawn pending_bg_spawn_{};
+    AsyncNpcSpawn pending_npc_spawn_{};
     AsyncWardrobeOp pending_wardrobe_op_{};
     HoverPreview hover_preview_;
     std::vector<DeferredOutfitCollection> deferred_outfit_collections_{};

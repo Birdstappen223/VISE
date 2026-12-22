@@ -1665,6 +1665,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         advance_save_protection(get_player_ped(), dt);
     }
     advance_bodyguard_spawn(ped, dt);
+    advance_npc_spawn(ped, dt);
     if (!wardrobe_perschar_advanced) {
         advance_wardrobe_op(ped, dt);
     }
@@ -7314,6 +7315,136 @@ void Trainer::prune_invalid_bodyguards() {
     bodyguard_count_cached_.store(bodyguards_.size(), std::memory_order_release);
 }
 
+void Trainer::prune_invalid_spawned_npcs() {
+    if (!inv_.ready()) {
+        return;
+    }
+
+    spawned_npcs_.erase(
+        std::remove_if(spawned_npcs_.begin(), spawned_npcs_.end(),
+                       [this](const TrackedNpc& npc) {
+                           return !npc.handle.valid() ||
+                                  !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc.handle);
+                       }),
+        spawned_npcs_.end());
+}
+
+void Trainer::delete_spawned_npc(std::size_t idx) {
+    enqueue([this, idx]() {
+        //prune_invalid_spawned_npcs();
+
+        if (idx >= spawned_npcs_.size()) {
+            notify("Spawned NPC no longer exists");
+            return;
+        }
+
+        if (pending_outfit_strip_.phase == OutfitStripPhase::WaitingRequest &&
+            pending_outfit_strip_.target_is_spawned_npc &&
+            handles_equal(pending_outfit_strip_.ped, spawned_npcs_[idx].handle)) {
+            notify("Wait for this NPC's outfit request to finish");
+            return;
+        }
+
+        const auto target = spawned_npcs_[idx];
+        const auto player_ped = get_player_ped();
+
+        if (!target.handle.valid()) {
+            notify("Invalid NPC handle");
+            return;
+        }
+
+        if ((player_ped.valid() && handles_equal(target.handle, player_ped)) ||
+            inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, target.handle)) {
+            notify("Refused: cannot delete player ped");
+            return;
+        }
+
+        if (original_protagonist_ped_.valid() &&
+            handles_equal(target.handle, original_protagonist_ped_)) {
+            notify("Refused: cannot delete preserved protagonist");
+            return;
+        }
+
+        const auto partner_ped =
+            inv_.call<vise::NativeHandle>(natives::hash::GET_PARTNER_PED);
+
+        if (partner_ped.valid() && handles_equal(target.handle, partner_ped)) {
+            notify("Refused: cannot delete story partner");
+            return;
+        }
+
+        if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target.handle)) {
+            spawned_npcs_.erase(spawned_npcs_.begin() +
+                                static_cast<std::ptrdiff_t>(idx));
+            notify("NPC no longer exists");
+            return;
+        }
+
+        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY,
+                        target.handle, true, true);
+
+        natives::AlignedHandle aligned(target.handle);
+        inv_.call<void>(natives::hash::DELETE_PED, &aligned);
+
+        if (aligned.to_handle().valid()) {
+            notify("NPC deletion may have failed");
+        } else {
+            notify("NPC deleted successfully");
+        }
+        
+        spawned_npcs_.erase(spawned_npcs_.begin() +
+                            static_cast<std::ptrdiff_t>(idx));
+        notify("Deleted NPC: " + target.label);
+    });
+}
+
+void Trainer::delete_all_spawned_npcs() {
+    enqueue([this]() {
+        //prune_invalid_spawned_npcs();
+
+        if (pending_outfit_strip_.phase == OutfitStripPhase::WaitingRequest &&
+            pending_outfit_strip_.target_is_spawned_npc) {
+            notify("Wait for the NPC outfit request to finish before deleting all");
+            return;
+        }
+
+        std::size_t deleted = 0;
+
+        for (const auto& npc : spawned_npcs_) {
+            const auto player_ped = get_player_ped();
+
+            if (!npc.handle.valid() ||
+                (player_ped.valid() && handles_equal(npc.handle, player_ped)) ||
+                inv_.call<bool>(natives::hash::IS_PED_A_PLAYER, npc.handle) ||
+                (original_protagonist_ped_.valid() &&
+                 handles_equal(npc.handle, original_protagonist_ped_))) {
+                continue;
+            }
+
+            const auto partner_ped =
+                inv_.call<vise::NativeHandle>(natives::hash::GET_PARTNER_PED);
+
+            if (partner_ped.valid() && handles_equal(npc.handle, partner_ped)) {
+                continue;
+            }
+
+            if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc.handle)) {
+                continue;
+            }
+
+            inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY,
+                            npc.handle, true, true);
+            natives::AlignedHandle aligned(npc.handle);
+            inv_.call<void>(natives::hash::DELETE_PED, &aligned);
+
+            ++deleted;
+        }
+
+        spawned_npcs_.clear();
+        notify("Deleted " + std::to_string(deleted) + " spawned NPC(s)");
+    });
+}
+
 void Trainer::configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped) {
     if (!inv_.ready() || !player_ped.valid() || !guard_ped.valid()) {
         return;
@@ -10570,6 +10701,14 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
             return build_bodyguard_spawn_category_page(bg_cat_idx);
         }
     }
+
+    {
+    std::size_t npc_cat_idx = 0u;
+    if (parse_menu_suffix_index(menu_id, "npc_spawn_cat_", npc_cat_idx)) {
+        return build_npc_spawn_category_page(npc_cat_idx);
+    }
+}
+
     if (menu_id == "self_scenarios")  return build_self_scenarios_page();
     if (menu_id == "self_scen_all")   return build_self_scenarios_all_page();
     if (menu_id.rfind("scen_cat_", 0) == 0) return build_self_scenario_category_page(menu_id);
@@ -10669,6 +10808,25 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
     if (menu_id == "wardrobe_models")     return build_wardrobe_models_hub_page();
     if (menu_id == "model_changer")       return build_model_changer_page();
     if (menu_id == "model_quick_picks")   return build_model_quick_picks_page();
+    if (menu_id == "npc_spawn_quick")     return build_npc_spawn_quick_picks_page();
+    if (menu_id == "npc_spawn_all")       return build_npc_spawn_all_page();
+    if (menu_id == "npc_spawn_categories") return build_npc_spawn_categories_page();
+    if (menu_id == "npc_spawned") return build_spawned_npcs_page();
+    
+    {
+        std::size_t npc_idx = 0u;
+        if (parse_menu_suffix_index(menu_id, "npc_spawned_npc_", npc_idx)) {
+            return build_spawned_npc_page(npc_idx);
+        }
+    }
+
+    {
+        std::size_t npc_idx = 0u;
+        if (parse_menu_suffix_index(menu_id, "npc_spawned_outfit_", npc_idx)) {
+            return build_spawned_npc_outfit_page(npc_idx);
+        }
+    }
+
     if (menu_id == "model_all")           return build_model_all_page();
     {
         std::size_t ped_cat_idx = 0u;
@@ -20740,6 +20898,60 @@ void Trainer::spawn_bodyguard_by_name(const std::string& raw_input) {
     }
     spawn_bodyguard_by_hash(hash64, label);
 }
+void Trainer::begin_npc_spawn_on_tick(vise::NativeHandle ped, uint64_t model_hash64,
+                                      const std::string& label) {
+    if (!ped.valid()) {
+        notify("Local player not ready");
+        return;
+    }
+    if (model_hash64 == 0u) {
+        notify("Invalid ped model hash");
+        return;
+    }
+    if (pending_npc_spawn_.phase != NpcSpawnPhase::Idle) {
+        notify("NPC spawn already in progress");
+        return;
+    }
+    if (!inv_.call<bool>(natives::hash::IS_MODEL_VALID, model_hash64) ||
+        !inv_.call<bool>(natives::hash::IS_MODEL_A_PED, model_hash64)) {
+        notify("Model is not a valid ped: " + (label.empty() ? format_hash64(model_hash64) : label));
+        return;
+    }
+
+    const auto pos = inv_.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, ped, true);
+    const float hdg = inv_.call<float>(natives::hash::GET_ENTITY_HEADING, ped);
+    const float safe_hdg = std::isfinite(hdg) ? hdg : 0.0f;
+
+    pending_npc_spawn_ = {};
+    pending_npc_spawn_.phase = NpcSpawnPhase::WaitingModel;
+    pending_npc_spawn_.model_hash = model_hash64;
+    pending_npc_spawn_.label = label.empty() ? format_hash64(model_hash64) : label;
+    pending_npc_spawn_.spawn_heading = safe_hdg;
+    pending_npc_spawn_.spawn_pos = {
+        pos.x - std::sin(safe_hdg) * 2.5f,
+        pos.y + std::cos(safe_hdg) * 2.5f,
+        pos.z,
+    };
+
+    inv_.call<void>(natives::hash::REQUEST_MODEL, model_hash64);
+    notify("Spawning NPC: " + pending_npc_spawn_.label + "...");
+}
+
+void Trainer::spawn_npc_by_hash(uint64_t model_hash64, const std::string& label) {
+    enqueue([this, model_hash64, label]() {
+        begin_npc_spawn_on_tick(get_player_ped(), model_hash64, label);
+    });
+}
+
+void Trainer::spawn_npc_by_name(const std::string& raw_input) {
+    uint64_t hash64 = 0u;
+    std::string label;
+    if (!parse_model_name_or_hash64(raw_input, hash64, label)) {
+        notify("Enter a valid ped model name or 0x... hash64");
+        return;
+    }
+    spawn_npc_by_hash(hash64, label);
+}
 
 void Trainer::spawn_nearby_npc_as_bodyguard(std::size_t idx) {
     NearbyPedEntry target{};
@@ -20859,6 +21071,121 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
         bodyguard_count_cached_.store(bodyguards_.size(), std::memory_order_release);
 
         abort_spawn("Spawned bodyguard: " + pending_bg_spawn_.label);
+    }
+}
+
+void Trainer::advance_npc_spawn(vise::NativeHandle ped, double dt) {
+    if (pending_npc_spawn_.phase == NpcSpawnPhase::Idle) {
+        return;
+    }
+    pending_npc_spawn_.elapsed_sec += dt;
+    pending_npc_spawn_.poll_timer_sec += dt;
+
+    auto abort_spawn = [&](const std::string& msg) {
+        if (!scarlett::retire_async_entity_task(pending_npc_spawn_.spawn_task)) {
+            return;
+        }
+        if (pending_npc_spawn_.model_hash != 0u) {
+            inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED,
+                            pending_npc_spawn_.model_hash);
+        }
+        pending_npc_spawn_ = {};
+        if (!msg.empty()) {
+            notify(msg);
+        }
+    };
+
+    if (pending_npc_spawn_.elapsed_sec > 12.0) {
+        abort_spawn("NPC spawn timed out: " + pending_npc_spawn_.label);
+        return;
+    }
+
+    if (pending_npc_spawn_.phase == NpcSpawnPhase::WaitingModel) {
+        if (pending_npc_spawn_.spawn_task.submit_retries == 0 &&
+            pending_npc_spawn_.poll_timer_sec < 0.05) {
+            return;
+        }
+        pending_npc_spawn_.poll_timer_sec = 0.0;
+
+        if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED,
+                             pending_npc_spawn_.model_hash)) {
+            return;
+        }
+
+        const auto cur_ped = ped.valid() ? ped : get_player_ped();
+        const auto cur_pos = inv_.call<vise::Vec3>(
+            natives::hash::GET_ENTITY_COORDS, cur_ped, true);
+        const float cur_hdg = inv_.call<float>(
+            natives::hash::GET_ENTITY_HEADING, cur_ped);
+
+        if (finite_vec3(cur_pos)) {
+            const float safe_hdg = std::isfinite(cur_hdg)
+                ? cur_hdg : pending_npc_spawn_.spawn_heading;
+
+            pending_npc_spawn_.spawn_heading = safe_hdg;
+            pending_npc_spawn_.spawn_pos = {
+                cur_pos.x - std::sin(safe_hdg) * 2.5f,
+                cur_pos.y + std::cos(safe_hdg) * 2.5f,
+                cur_pos.z,
+            };
+        }
+
+        constexpr int32_t kMaxTaskSubmitRetries = 30;
+        const int32_t retries = pending_npc_spawn_.spawn_task.submit_retries;
+        std::string reason;
+
+        if (!scarlett::submit_ped_create_task(
+                inv_,
+                pending_npc_spawn_.model_hash,
+                pending_npc_spawn_.spawn_pos,
+                pending_npc_spawn_.spawn_heading,
+                pending_npc_spawn_.spawn_task,
+                &reason)) {
+            if (scarlett::game_image_base() != 0u &&
+                scarlett::is_transient_task_token_reason(reason) &&
+                retries < kMaxTaskSubmitRetries) {
+                pending_npc_spawn_.spawn_task.submit_retries = retries + 1;
+                return;
+            }
+
+            const std::string detail = reason.empty() ? "unknown" : reason;
+            abort_spawn("NPC spawner unavailable (" + detail + ")");
+            return;
+        }
+
+        pending_npc_spawn_.phase = NpcSpawnPhase::WaitingSpawnTask;
+        pending_npc_spawn_.elapsed_sec = 0.0;
+        return;
+    }
+
+    if (pending_npc_spawn_.phase == NpcSpawnPhase::WaitingSpawnTask) {
+        vise::NativeHandle npc_ped{};
+        bool refused = false;
+
+        const int poll = scarlett::poll_async_entity_task(
+            pending_npc_spawn_.spawn_task, npc_ped, refused);
+
+        if (poll == 0) {
+            return;
+        }
+
+        if (poll < 0 || !npc_ped.valid() ||
+            !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc_ped)) {
+            abort_spawn(refused
+                ? ("Engine refused NPC spawn: " + pending_npc_spawn_.label)
+                : ("NPC spawn failed: " + pending_npc_spawn_.label));
+            return;
+        }
+
+        (void)scarlett::set_entity_visibility_safe(inv_, npc_ped, true);
+        inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY,
+                        npc_ped, true, true);
+
+      //prune_invalid_spawned_npcs();//
+        spawned_npcs_.push_back(
+            TrackedNpc{npc_ped, pending_npc_spawn_.label});
+        abort_spawn("Spawned NPC: " + pending_npc_spawn_.label +
+                    " (tracked: " + std::to_string(spawned_npcs_.size()) + ")");
     }
 }
 
@@ -21069,6 +21396,179 @@ MenuPage Trainer::build_bodyguard_spawn_category_page(std::size_t category_idx) 
             std::move(badge)));
         set_catalog_ped_picture(p, entry);
     }
+    return p;
+}
+
+MenuPage Trainer::build_npc_spawn_category_page(std::size_t category_idx) {
+    MenuPage p{};
+    p.id = "npc_spawn_cat_" + std::to_string(category_idx);
+
+    if (category_idx >= ped_catalog::kPedCategories.size()) {
+        p.subtitle = "NPC SPAWNER CATEGORY";
+        p.rows.push_back(make_action(
+            "Invalid category (Press Back)",
+            "Press Back to return.",
+            []() {}));
+        return p;
+    }
+
+    const auto& cat = ped_catalog::kPedCategories[category_idx];
+    const std::size_t first = static_cast<std::size_t>(cat.first_index);
+    const std::size_t end = std::min(
+        first + static_cast<std::size_t>(cat.count),
+        ped_catalog::kPedCatalog.size());
+
+    bool show_all = false;
+    std::vector<uint8_t> cat_valid;
+
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        show_all = ped_show_all_models_;
+        cat_valid.assign(
+            ped_model_valid_cache_.begin() + static_cast<std::ptrdiff_t>(first),
+            ped_model_valid_cache_.begin() + static_cast<std::ptrdiff_t>(end));
+    }
+
+    p.subtitle = std::string(cat.name) + " NPCS (" +
+                 std::to_string(cat.count) + ")  [/ SEARCH]";
+    p.searchable = true;
+    p.rows.reserve(cat.count + 2u);
+
+    p.rows.push_back(make_search_trigger(
+        std::string("Search ") + cat.name + " (/ or Ctrl+F)",
+        "Type to filter " + std::string(cat.name) + " NPC models."));
+
+    for (std::size_t i = first; i < end; ++i) {
+        const uint8_t vst = cat_valid[i - first];
+
+        if (!show_all && vst == 2u) {
+            continue;
+        }
+
+        const auto& entry = ped_catalog::kPedCatalog[i];
+        const uint64_t hash = entry.model_hash64;
+        const std::string name = entry.name;
+
+        std::string badge = (vst == 1u) ? "VALID" :
+                            ((vst == 2u) ? "N/A" : "SPAWN");
+
+        p.rows.push_back(make_action(
+            name,
+            "Enter to spawn '" +
+                std::string(entry.display_name ? entry.display_name : entry.name) +
+                "' as an NPC [" + format_hash64(hash) + "].",
+            [this, hash, name]() {
+                spawn_npc_by_hash(hash, name);
+            },
+            std::move(badge)));
+
+        set_catalog_ped_picture(p, entry);
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_spawned_npcs_page() {
+    MenuPage p{};
+    p.id = "npc_spawned";
+    p.subtitle = "SPAWNED NPCS";
+    p.searchable = true;
+
+    //prune_invalid_spawned_npcs();
+
+    p.rows.push_back(make_action(
+        "Delete All Spawned NPCs",
+        "Delete every NPC created by this spawner.",
+        [this]() {
+            delete_all_spawned_npcs();
+        },
+        "DEL ALL"));
+
+    if (spawned_npcs_.empty()) {
+        p.rows.push_back(make_action(
+            "No Spawned NPCs",
+            "Spawn an NPC first to see it listed here.",
+            []() {},
+            "EMPTY"));
+        return p;
+    }
+
+    p.rows.push_back(make_section(
+        "TRACKED NPCS (" + std::to_string(spawned_npcs_.size()) + ")"));
+
+    for (std::size_t i = 0; i < spawned_npcs_.size(); ++i) {
+        const std::string label = spawned_npcs_[i].label;
+
+        p.rows.push_back(make_submenu(
+            label,
+            "Customize this NPC's outfit or delete it.",
+            "npc_spawned_npc_" + std::to_string(i)));
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_spawned_npc_page(std::size_t idx) {
+    MenuPage p{};
+    p.id = "npc_spawned_npc_" + std::to_string(idx);
+    p.subtitle = "SPAWNED NPC";
+
+    if (idx >= spawned_npcs_.size()) {
+        p.rows.push_back(make_action(
+            "NPC no longer tracked",
+            "Return to the spawned NPC list.",
+            []() {},
+            "INVALID"));
+        return p;
+    }
+
+    const std::string label = spawned_npcs_[idx].label;
+    p.subtitle = label;
+
+    p.rows.push_back(make_submenu(
+        "Customize Outfit",
+        "Remove individual clothing and accessory slots.",
+        "npc_spawned_outfit_" + std::to_string(idx)));
+
+    p.rows.push_back(make_action(
+        "Delete NPC",
+        "Delete this NPC from the world.",
+        [this, idx]() {
+            delete_spawned_npc(idx);
+        },
+        "DELETE"));
+
+    return p;
+}
+
+MenuPage Trainer::build_spawned_npc_outfit_page(std::size_t idx) {
+    MenuPage p{};
+    p.id = "npc_spawned_outfit_" + std::to_string(idx);
+    p.subtitle = "NPC OUTFIT CUSTOMIZER";
+    p.searchable = true;
+
+    if (idx >= spawned_npcs_.size()) {
+        p.rows.push_back(make_action(
+            "NPC no longer tracked",
+            "Return to the spawned NPC list.",
+            []() {},
+            "INVALID"));
+        return p;
+    }
+
+    for (const auto& tag : kWardrobeStripTags) {
+        const uint32_t h = tag.tag_hash;
+        const std::string name = tag.display_name;
+
+        p.rows.push_back(make_action(
+            "Remove " + name,
+            std::string(tag.description),
+            [this, idx, h, name]() {
+                remove_spawned_npc_wardrobe_tag(idx, h, name);
+            },
+            tag.tag_name));
+    }
+
     return p;
 }
 
@@ -21820,7 +22320,8 @@ void Trainer::advance_outfit_strip(vise::NativeHandle ped, double dt) {
     pending_outfit_strip_.elapsed_sec += dt;
     vise::NativeHandle target = pending_outfit_strip_.ped.valid() ? pending_outfit_strip_.ped : ped;
     const bool ped_ok = target.valid() &&
-        inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target);
+        (pending_outfit_strip_.target_is_spawned_npc ||
+        inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target));
     const bool timed_out = pending_outfit_strip_.elapsed_sec > 8.0;
     if (!ped_ok || timed_out) {
         log(VISE_LOG_WARN, timed_out
@@ -22387,6 +22888,7 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
             pending_outfit_strip_.phase = OutfitStripPhase::WaitingRequest;
             pending_outfit_strip_.collection = stripped.collection;
             pending_outfit_strip_.ped = ped;
+            pending_outfit_strip_.target_is_spawned_npc = false;
             pending_outfit_strip_.request_lo = stripped.request_lo;
             pending_outfit_strip_.request_hi = stripped.request_hi;
             pending_outfit_strip_.elapsed_sec = 0.0;
@@ -22404,6 +22906,78 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
             notify("Failed to allocate outfit collection");
         } else {
             notify("Nothing worn in slot: " + resolved);
+        }
+    });
+}
+
+void Trainer::remove_spawned_npc_wardrobe_tag(
+    std::size_t idx, uint32_t tag_hash, const std::string& label) {
+
+    if (tag_hash == 0u) {
+        notify("Invalid wardrobe tag hash");
+        return;
+    }
+
+    const std::string resolved =
+        label.empty() ? format_hash32(tag_hash) : label;
+
+    enqueue([this, idx, tag_hash, resolved]() {
+        if (pending_outfit_strip_.phase != OutfitStripPhase::Idle) {
+            notify("Another outfit request is still pending");
+            return;
+        }
+
+        if (idx >= spawned_npcs_.size()) {
+            notify("NPC no longer tracked");
+            return;
+        }
+
+        const auto target = spawned_npcs_[idx].handle;
+
+        if (!target.valid()) {
+            notify("Invalid NPC handle");
+            return;
+        }
+
+        const auto player_ped = get_player_ped();
+        if ((player_ped.valid() && handles_equal(target, player_ped)) ||
+            (original_protagonist_ped_.valid() &&
+             handles_equal(target, original_protagonist_ped_))) {
+            notify("Refused: protected character");
+            return;
+        }
+
+        const auto partner_ped =
+            inv_.call<vise::NativeHandle>(natives::hash::GET_PARTNER_PED);
+
+        if (partner_ped.valid() && handles_equal(target, partner_ped)) {
+            notify("Refused: story partner");
+            return;
+        }
+
+        const auto stripped =
+            scarlett::strip_ped_outfit_slot(inv_, target, tag_hash);
+
+        if (!stripped.collection_ready) {
+            notify("Failed to create NPC outfit collection");
+            return;
+        }
+
+        if (stripped.request_pending) {
+            
+            pending_outfit_strip_.phase = OutfitStripPhase::WaitingRequest;
+            pending_outfit_strip_.collection = stripped.collection;
+            pending_outfit_strip_.ped = target;
+            pending_outfit_strip_.target_is_spawned_npc = true;
+            pending_outfit_strip_.request_lo = stripped.request_lo;
+            pending_outfit_strip_.request_hi = stripped.request_hi;
+            pending_outfit_strip_.elapsed_sec = 0.0;
+        }
+
+        if (stripped.removed > 0u || stripped.knocked_props) {
+            notify("NPC outfit stripped: " + resolved);
+        } else {
+            notify("No matching outfit items found: " + resolved);
         }
     });
 }
@@ -23173,6 +23747,31 @@ MenuPage Trainer::build_model_changer_page() {
         p.rows.push_back(std::move(cat_row));
     }
 
+    p.rows.push_back(make_section("NPC SPAWNER"));
+
+    p.rows.push_back(make_submenu(
+        "Spawn Quick Picks",
+        "Spawn animals, police, SWAT, firefighters and other favorites as separate NPCs.",
+        "npc_spawn_quick"));
+    p.rows.push_back(make_submenu(
+         "Search All NPCs",
+       "Browse and spawn NPCs from the full ped catalog.",
+         "npc_spawn_all"));
+    p.rows.push_back(make_submenu(
+       "Browse Categories",
+       "Browse NPCs by category: police, animals, gangs, workers and more.",
+       "npc_spawn_categories"));
+    p.rows.push_back(make_text_input(
+        "Custom NPC (Name / 0xHash)",
+        "Enter a ped model name or 64-bit 0xHash, then press Enter to spawn it near you.",
+       "NPC MODEL",
+    [this](const std::string& raw) {
+        spawn_npc_by_name(raw);
+    }));
+    p.rows.push_back(make_submenu(
+    "Spawned NPCs",
+    "View and manage NPCs created by this spawner.",
+    "npc_spawned"));
     p.rows.push_back(make_section("LIVE & CUSTOM"));
     {
         MenuRow live_row = make_submenu(
@@ -23282,6 +23881,145 @@ MenuPage Trainer::build_model_quick_picks_page() {
         "1-click safe recovery back to Lucia protagonist ped.",
         [this]() { restore_protagonist(true); },
         "LUCIA"));
+
+    return p;
+}
+
+MenuPage Trainer::build_npc_spawn_quick_picks_page() {
+    MenuPage p{};
+    p.id = "npc_spawn_quick";
+    p.subtitle = "NPC SPAWNER QUICK PICKS (" + std::to_string(kPedQuickPicks.size()) + ")";
+    p.searchable = true;
+
+    p.rows.push_back(make_search_trigger(
+        "Filter NPC Quick Picks (/ or Ctrl+F)",
+        "Filter animals, police, SWAT, firefighter & paramedic favorites."));
+
+    p.rows.push_back(make_section("ANIMALS & WILDLIFE"));
+    for (const auto& pick : kPedQuickPicks) {
+        if (!pick.is_animal) {
+            continue;
+        }
+
+        const uint64_t hash = pick.model_hash64;
+        const std::string model_name = pick.model_name;
+        const std::string display = pick.display_name;
+
+        p.rows.push_back(make_action(
+            display,
+            "Verified model '" + model_name + "' [" + format_hash64(hash) + "] - Enter to spawn NPC.",
+            [this, hash, model_name]() {
+                spawn_npc_by_hash(hash, model_name);
+            },
+            pick.badge));
+        p.rows.back().picture = art::animal(hash);
+    }
+
+    p.rows.push_back(make_section("POLICE, SWAT & FIRST RESPONDERS"));
+    for (const auto& pick : kPedQuickPicks) {
+        if (pick.is_animal) {
+            continue;
+        }
+
+        const uint64_t hash = pick.model_hash64;
+        const std::string model_name = pick.model_name;
+        const std::string display = pick.display_name;
+
+        p.rows.push_back(make_action(
+            display,
+            "Verified model '" + model_name + "' [" + format_hash64(hash) + "] - Enter to spawn NPC.",
+            [this, hash, model_name]() {
+                spawn_npc_by_hash(hash, model_name);
+            },
+            pick.badge));
+        p.rows.back().picture = art::animal(hash);
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_npc_spawn_all_page() {
+    bool show_all = false;
+    std::array<uint8_t, ped_catalog::kPedCatalog.size()> valid_cache{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        show_all = ped_show_all_models_;
+        valid_cache = ped_model_valid_cache_;
+    }
+
+    MenuPage p{};
+    p.id = "npc_spawn_all";
+    p.subtitle = "SPAWN ALL NPCS (" + std::to_string(ped_catalog::kPedCatalog.size()) + ")";
+    p.searchable = true;
+    p.rows.reserve(ped_catalog::kPedCatalog.size() + 3u);
+
+    p.rows.push_back(make_search_trigger(
+        "Search All NPCs (/ or Ctrl+F)",
+        "Type any ped or animal name to find an NPC to spawn."));
+
+    p.rows.push_back(make_toggle(
+        "Show Unshipped / Unavailable Models",
+        "Show models marked unavailable by live IS_MODEL_A_PED validation.",
+        show_all,
+        [this](bool v) { set_ped_show_all_models(v); }));
+
+    for (std::size_t i = 0u; i < ped_catalog::kPedCatalog.size(); ++i) {
+        const uint8_t vst = valid_cache[i];
+        if (!show_all && vst == 2u) {
+            continue;
+        }
+
+        const auto& entry = ped_catalog::kPedCatalog[i];
+        const uint64_t hash = entry.model_hash64;
+        const std::string name = entry.name;
+        const char* cat_name = (entry.category_idx < ped_catalog::kPedCategories.size())
+                                   ? ped_catalog::kPedCategories[entry.category_idx].name
+                                   : "Ped";
+
+        std::string badge = (vst == 1u) ? "VALID" : ((vst == 2u) ? "N/A" : cat_name);
+
+        p.rows.push_back(make_action(
+            name,
+            std::string(cat_name) + " | Enter to spawn NPC [" + format_hash64(hash) + "].",
+            [this, hash, name]() {
+                spawn_npc_by_hash(hash, name);
+            },
+            std::move(badge)));
+
+        set_catalog_ped_picture(p, entry);
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_npc_spawn_categories_page() {
+    MenuPage p{};
+    p.id = "npc_spawn_categories";
+    p.subtitle = "NPC SPAWNER CATEGORIES";
+    p.searchable = true;
+
+    p.rows.push_back(make_search_trigger(
+        "Search NPC Categories (/ or Ctrl+F)",
+        "Find a category of NPCs to spawn."));
+
+    p.rows.push_back(make_section("NPC CATEGORIES"));
+
+    for (std::size_t ci = 0u; ci < ped_catalog::kPedCategories.size(); ++ci) {
+        const auto& cat = ped_catalog::kPedCategories[ci];
+
+        MenuRow cat_row = make_submenu(
+            cat.name,
+            "Browse & search " + std::to_string(cat.count) + " " +
+                cat.name + " models to spawn as NPCs.",
+            "npc_spawn_cat_" + std::to_string(ci));
+
+        cat_row.right_text = std::to_string(cat.count);
+        cat_row.on_activate = [this, ci]() {
+            validate_ped_category(ci);
+        };
+
+        p.rows.push_back(std::move(cat_row));
+    }
 
     return p;
 }
