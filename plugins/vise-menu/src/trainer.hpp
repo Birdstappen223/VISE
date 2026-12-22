@@ -1552,6 +1552,23 @@ private:
     MenuPage build_self_anim_favorites_page();
     MenuPage build_self_anim_all_page();
     MenuPage build_self_anim_category_page(const std::string& category_id);
+    MenuPage build_spawned_npc_anim_page(std::size_t idx);
+
+    MenuPage build_spawned_npc_anim_favorites_page(std::size_t idx);
+    MenuPage build_spawned_npc_anim_all_page(std::size_t idx);
+    MenuPage build_spawned_npc_anim_category_page(
+        std::size_t idx,
+        const std::string& category_id);
+        void request_spawned_npc_anim_playback(
+        std::size_t idx,
+        const std::string& dict_input,
+        const std::string& clip_input);
+
+    void advance_spawned_npc_anim_tick(double dt);
+    MenuPage build_spawned_npc_anim_custom_page(std::size_t idx);
+    MenuPage build_spawned_npc_anim_zcd_page(
+        std::size_t idx,
+        const std::string& menu_id);
     MenuPage build_self_core_stats_page();
     MenuPage build_training_page(const std::string& menu_id);
     MenuPage build_sandbox_page(const std::string& menu_id);
@@ -1610,6 +1627,7 @@ private:
     MenuPage build_object_manage_page();
     MenuPage build_object_inspector_page(std::size_t idx);
     MenuPage build_wardrobe_models_hub_page();
+    MenuPage build_npc_spawner_page();
     MenuPage build_model_changer_page();
     MenuPage build_model_quick_picks_page();
     MenuPage build_model_all_page();
@@ -1987,6 +2005,8 @@ private:
 
     // Script-thread-only runtime state for Animation Player, Mission Replay, and Core Stats.
     anims::AnimRequestState anim_request_{};
+    anims::AnimRequestState spawned_npc_anim_request_{};
+    vise::NativeHandle spawned_npc_anim_target_{};
     custom_anims::CustomAnimCatalog custom_anim_catalog_{};
     vise_handle_t anim_registered_event_{};
     // Pause menu Quit Game row. The mutex only guards the handle and the confirm gate;

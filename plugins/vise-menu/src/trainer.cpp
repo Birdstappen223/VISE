@@ -1695,6 +1695,7 @@ void Trainer::on_script_tick(double dt_seconds) {
 
     const auto misc_hud_t0 = std::chrono::steady_clock::now();
     advance_anim_player_tick(ped, dt);
+    advance_spawned_npc_anim_tick(dt);
     advance_mission_replay_tick(dt);
     advance_story_flow_status();
     sample_core_stats_tick(ped, dt);
@@ -7346,6 +7347,20 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
         }
 
         const auto target = spawned_npcs_[idx];
+        const auto cancel_spawned_npc_animation = [this, &target]() {
+            if (!spawned_npc_anim_target_.valid() ||
+                !handles_equal(spawned_npc_anim_target_, target.handle)) {
+                return;
+            }
+
+            const auto remove_dict = [this](uint32_t dh) {
+                inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+            };
+
+            anims::release_anim_dict(spawned_npc_anim_request_, remove_dict);
+            spawned_npc_anim_request_ = {};
+            spawned_npc_anim_target_ = {};
+        };
         const auto player_ped = get_player_ped();
 
         if (!target.handle.valid()) {
@@ -7374,11 +7389,14 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
         }
 
         if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target.handle)) {
+            cancel_spawned_npc_animation();
             spawned_npcs_.erase(spawned_npcs_.begin() +
                                 static_cast<std::ptrdiff_t>(idx));
             notify("NPC no longer exists");
             return;
         }
+
+        cancel_spawned_npc_animation();
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY,
                         target.handle, true, true);
@@ -10806,6 +10824,7 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
         }
     }
     if (menu_id == "wardrobe_models")     return build_wardrobe_models_hub_page();
+    if (menu_id == "npc_spawner")       return build_npc_spawner_page();
     if (menu_id == "model_changer")       return build_model_changer_page();
     if (menu_id == "model_quick_picks")   return build_model_quick_picks_page();
     if (menu_id == "npc_spawn_quick")     return build_npc_spawn_quick_picks_page();
@@ -10817,6 +10836,77 @@ MenuPage Trainer::build_page(const std::string& menu_id) {
         std::size_t npc_idx = 0u;
         if (parse_menu_suffix_index(menu_id, "npc_spawned_npc_", npc_idx)) {
             return build_spawned_npc_page(npc_idx);
+        }
+    }
+
+    {
+        std::size_t npc_idx = 0u;
+
+        if (parse_menu_suffix_index(
+                menu_id, "npc_spawned_anim_favorites_", npc_idx)) {
+            return build_spawned_npc_anim_favorites_page(npc_idx);
+        }
+
+        if (parse_menu_suffix_index(
+                menu_id, "npc_spawned_anim_all_", npc_idx)) {
+            return build_spawned_npc_anim_all_page(npc_idx);
+        }
+
+        constexpr std::string_view cat_prefix = "npc_spawned_anim_cat_";
+
+        if (menu_id.compare(0, cat_prefix.size(), cat_prefix) == 0) {
+            const auto separator = menu_id.find('_', cat_prefix.size());
+
+            if (separator != std::string::npos) {
+                const auto index_text = menu_id.substr(
+                    cat_prefix.size(), separator - cat_prefix.size());
+
+                std::size_t parsed_idx = 0u;
+                try {
+                    parsed_idx = static_cast<std::size_t>(
+                        std::stoull(index_text));
+
+                    return build_spawned_npc_anim_category_page(
+                        parsed_idx, menu_id.substr(separator + 1));
+                } catch (...) {
+                    // Invalid category page ID; continue dispatch.
+                }
+            }
+        }
+    }
+
+    {
+        std::size_t npc_idx = 0u;
+        if (parse_menu_suffix_index(
+                menu_id, "npc_spawned_anim_custom_", npc_idx)) {
+            return build_spawned_npc_anim_custom_page(npc_idx);
+        }
+    }
+
+    {
+        constexpr std::string_view prefix = "npc_spawned_anim_zcd_";
+
+        if (menu_id.compare(0, prefix.size(), prefix) == 0) {
+            const auto separator = menu_id.find('_', prefix.size());
+
+            if (separator != std::string::npos) {
+                try {
+                    const auto npc_idx = static_cast<std::size_t>(
+                        std::stoull(menu_id.substr(
+                            prefix.size(), separator - prefix.size())));
+
+                    return build_spawned_npc_anim_zcd_page(npc_idx, menu_id);
+                } catch (...) {
+                    // Invalid NPC index; continue dispatch.
+                }
+            }
+        }
+    }
+
+    {
+        std::size_t npc_idx = 0u;
+        if (parse_menu_suffix_index(menu_id, "npc_spawned_anim_", npc_idx)) {
+            return build_spawned_npc_anim_page(npc_idx);
         }
     }
 
@@ -10863,6 +10953,10 @@ MenuPage Trainer::build_main_page() {
     p.id = "main";
     p.subtitle = "MAIN MENU";
     p.rows.push_back(make_submenu("Self Menu",       "Invincibility, movement, invisibility, noclip, and wallet cash.", "self"));
+    p.rows.push_back(make_submenu(
+        "NPC Spawner",
+        "Spawn, search, and manage separate world NPCs.",
+        "npc_spawner"));
     p.rows.push_back(make_submenu("Wardrobe & Model Changer",
                                   "Become ANY NPC/ped, copy outfits, equip live wardrobe presets/items, and adjust grooming.",
                                   "wardrobe_models"));
@@ -21526,6 +21620,10 @@ MenuPage Trainer::build_spawned_npc_page(std::size_t idx) {
     p.subtitle = label;
 
     p.rows.push_back(make_submenu(
+        "Animation Player",
+        "Play animations on this spawned NPC.",
+        "npc_spawned_anim_" + std::to_string(idx)));
+    p.rows.push_back(make_submenu(
         "Customize Outfit",
         "Remove individual clothing and accessory slots.",
         "npc_spawned_outfit_" + std::to_string(idx)));
@@ -23680,6 +23778,42 @@ MenuPage Trainer::build_wardrobe_models_hub_page() {
     return p;
 }
 
+MenuPage Trainer::build_npc_spawner_page() {
+    MenuPage p{};
+    p.id = "npc_spawner";
+    p.subtitle = "NPC SPAWNER";
+
+    p.rows.push_back(make_submenu(
+        "Spawn Quick Picks",
+        "Spawn animals, police, SWAT, firefighters and other favorites as separate NPCs.",
+        "npc_spawn_quick"));
+
+    p.rows.push_back(make_submenu(
+        "Search All NPCs",
+        "Browse and spawn NPCs from the full ped catalog.",
+        "npc_spawn_all"));
+
+    p.rows.push_back(make_submenu(
+        "Browse Categories",
+        "Browse NPCs by category: police, animals, gangs, workers and more.",
+        "npc_spawn_categories"));
+
+    p.rows.push_back(make_text_input(
+        "Custom NPC (Name / 0xHash)",
+        "Enter a ped model name or 64-bit 0xHash, then press Enter to spawn it near you.",
+        "NPC MODEL",
+        [this](const std::string& raw) {
+            spawn_npc_by_name(raw);
+        }));
+
+    p.rows.push_back(make_submenu(
+        "Spawned NPCs",
+        "View and manage NPCs created by this spawner.",
+        "npc_spawned"));
+
+    return p;
+}
+
 MenuPage Trainer::build_model_changer_page() {
     const auto nearby = nearby_npcs_snapshot();
     const auto live_peds = live_ped_models_snapshot();
@@ -23747,31 +23881,6 @@ MenuPage Trainer::build_model_changer_page() {
         p.rows.push_back(std::move(cat_row));
     }
 
-    p.rows.push_back(make_section("NPC SPAWNER"));
-
-    p.rows.push_back(make_submenu(
-        "Spawn Quick Picks",
-        "Spawn animals, police, SWAT, firefighters and other favorites as separate NPCs.",
-        "npc_spawn_quick"));
-    p.rows.push_back(make_submenu(
-         "Search All NPCs",
-       "Browse and spawn NPCs from the full ped catalog.",
-         "npc_spawn_all"));
-    p.rows.push_back(make_submenu(
-       "Browse Categories",
-       "Browse NPCs by category: police, animals, gangs, workers and more.",
-       "npc_spawn_categories"));
-    p.rows.push_back(make_text_input(
-        "Custom NPC (Name / 0xHash)",
-        "Enter a ped model name or 64-bit 0xHash, then press Enter to spawn it near you.",
-       "NPC MODEL",
-    [this](const std::string& raw) {
-        spawn_npc_by_name(raw);
-    }));
-    p.rows.push_back(make_submenu(
-    "Spawned NPCs",
-    "View and manage NPCs created by this spawner.",
-    "npc_spawned"));
     p.rows.push_back(make_section("LIVE & CUSTOM"));
     {
         MenuRow live_row = make_submenu(
@@ -24956,6 +25065,78 @@ void Trainer::request_custom_anim_playback(const std::string& dict_input,
     });
 }
 
+void Trainer::request_spawned_npc_anim_playback(
+    std::size_t idx,
+    const std::string& dict_input,
+    const std::string& clip_input) {
+
+    uint32_t dict_hash = 0u;
+    uint32_t clip_hash = 0u;
+
+    if (!anims::parse_hash_or_name_u32(dict_input, dict_hash)) {
+        notify("Invalid anim dict (enter name or 0xHEX hash)");
+        return;
+    }
+
+    if (!anims::parse_hash_or_name_u32(clip_input, clip_hash)) {
+        notify("Invalid anim clip (enter name or 0xHEX hash)");
+        return;
+    }
+
+    anims::AnimPlaybackOptions opts{};
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+        anim_custom_dict_input_ = dict_input;
+        anim_custom_clip_input_ = clip_input;
+    }
+
+    enqueue([this, idx, dict_hash, clip_hash, dict_input, clip_input, opts]() {
+        if (idx >= spawned_npcs_.size()) {
+            notify("Spawned NPC no longer exists");
+            return;
+        }
+
+        const auto ped = spawned_npcs_[idx].handle;
+        if (!ped.valid()) {
+            notify("Invalid spawned NPC handle");
+            return;
+        }
+
+        const auto outcome = anims::begin_anim_dict_request(
+            spawned_npc_anim_request_,
+            dict_hash,
+            clip_hash,
+            dict_input,
+            clip_input,
+            opts,
+            [this](uint32_t dh) {
+                return inv_.call<bool>(natives::hash::DOES_ANIM_DICT_EXIST, dh);
+            },
+            [this](uint32_t dh) {
+                inv_.call<void>(natives::hash::REQUEST_ANIM_DICT, dh);
+            },
+            [this](uint32_t dh) {
+                inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+            },
+            [this](anims::AnimRequestState& st) {
+                if (st.ped.valid()) {
+                    anims::stop_active_animation(inv_, st.ped, st);
+                }
+            });
+
+        if (outcome == anims::AnimTickOutcome::DictMissing) {
+            notify("Anim dict not found: " + format_hash32(dict_hash));
+            return;
+        }
+
+        spawned_npc_anim_target_ = ped;
+        spawned_npc_anim_request_.ped = ped;
+
+        notify("Streaming NPC anim dict " + format_hash32(dict_hash) + "...");
+    });
+}
+
 void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
     if (anim_request_.phase != anims::AnimRequestPhase::WaitingDict &&
         anim_request_.phase != anims::AnimRequestPhase::WaitingPlayback) {
@@ -25005,6 +25186,76 @@ void Trainer::advance_anim_player_tick(vise::NativeHandle ped, double dt) {
         notify("Timed out loading anim dict " + format_hash32(anim_request_.dict_hash));
     } else if (outcome == anims::AnimTickOutcome::PlaybackFailed) {
         notify("Anim did not start: " + anim_request_.clip_label + " (" + format_hash32(anim_request_.dict_hash) + ")");
+    }
+}
+
+void Trainer::advance_spawned_npc_anim_tick(double dt) {
+    if (spawned_npc_anim_request_.phase != anims::AnimRequestPhase::WaitingDict &&
+        spawned_npc_anim_request_.phase != anims::AnimRequestPhase::WaitingPlayback) {
+        return;
+    }
+
+    const auto remove_dict = [this](uint32_t dh) {
+        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+    };
+
+    const auto ped = spawned_npc_anim_target_;
+
+    if (!ped.valid()) {
+        anims::release_anim_dict(spawned_npc_anim_request_, remove_dict);
+        spawned_npc_anim_request_ = {};
+        spawned_npc_anim_target_ = {};
+        notify("NPC animation canceled: invalid target");
+        return;
+    }
+
+    const auto outcome = anims::advance_anim_request_tick(
+        spawned_npc_anim_request_,
+        dt,
+        [this](uint32_t dh) {
+            return inv_.call<bool>(natives::hash::HAS_ANIM_DICT_LOADED, dh);
+        },
+        [this, ped](uint32_t dh, uint32_t ch,
+                    const anims::AnimPlaybackOptions& opts) {
+            vise::Vec3 pos{};
+            vise::Vec3 rot{};
+
+            if (opts.use_at_position) {
+                pos = inv_.call<vise::Vec3>(
+                    natives::hash::GET_ENTITY_COORDS, ped, true);
+                rot = inv_.call<vise::Vec3>(
+                    natives::hash::GET_ENTITY_ROTATION, ped, int32_t{2});
+            }
+
+            const auto params =
+                anims::build_scripted_anim_params(dh, ch, opts, pos, rot);
+
+            vise::NativeCall call{};
+            call.push_handle(ped);
+            natives::Invoker::push_arg(call, &params);
+            return inv_.call_raw(
+                natives::hash::PLAY_ENTITY_SCRIPTED_ANIM, call);
+        },
+        [this, ped](uint32_t dh, uint32_t ch) {
+            return inv_.call<bool>(
+                natives::hash::IS_ENTITY_PLAYING_ANIM,
+                ped, dh, ch, int32_t{1});
+        },
+        remove_dict,
+        [this](anims::AnimRequestState& st) {
+            if (st.ped.valid()) {
+                anims::stop_active_animation(inv_, st.ped, st);
+            }
+        });
+
+    if (outcome == anims::AnimTickOutcome::StartedPlaying) {
+        notify("Playing NPC anim: " + spawned_npc_anim_request_.clip_label);
+    } else if (outcome == anims::AnimTickOutcome::TimedOut) {
+        notify("Timed out loading NPC anim dict " +
+               format_hash32(spawned_npc_anim_request_.dict_hash));
+    } else if (outcome == anims::AnimTickOutcome::PlaybackFailed) {
+        notify("NPC anim did not start: " +
+               spawned_npc_anim_request_.clip_label);
     }
 }
 
@@ -25457,6 +25708,442 @@ MenuPage Trainer::build_self_animations_page() {
     return p;
 }
 
+MenuPage Trainer::build_spawned_npc_anim_page(std::size_t idx) {
+    anims::AnimPlaybackOptions opts{};
+    std::string custom_dict;
+    std::string custom_clip{};
+
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        opts = anim_opts_;
+        custom_dict = anim_custom_dict_input_;
+        custom_clip = anim_custom_clip_input_;
+    }
+
+    MenuPage p{};
+    p.id = "npc_spawned_anim_" + std::to_string(idx);
+    p.subtitle = "NPC ANIMATION PLAYER";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops the active scripted animation on this spawned NPC.",
+        [this, idx]() {
+            enqueue([this, idx]() {
+                if (idx >= spawned_npcs_.size()) {
+                    notify("Spawned NPC no longer exists");
+                    return;
+                }
+
+                const auto ped = spawned_npcs_[idx].handle;
+
+                if (spawned_npc_anim_target_.valid() &&
+                    handles_equal(spawned_npc_anim_target_, ped)) {
+                    const auto remove_dict = [this](uint32_t dh) {
+                        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+                    };
+
+                    anims::release_anim_dict(
+                        spawned_npc_anim_request_, remove_dict);
+                    spawned_npc_anim_request_ = {};
+                    spawned_npc_anim_target_ = {};
+                }
+
+                if (ped.valid()) {
+                    anims::stop_active_animation(
+                        inv_, ped, spawned_npc_anim_request_);
+                }
+
+                notify("Stopped NPC animation");
+            });
+        },
+        "STOP"));
+
+    p.rows.push_back(make_submenu(
+        "Custom Streamed Packs",
+        "Browse streamed .zcd animation dictionaries for this NPC.",
+        "npc_spawned_anim_custom_" + std::to_string(idx)));
+
+        {
+        std::size_t fav_count = 0u;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            fav_count = anim_favorites_.ids().size();
+        }
+
+        MenuRow fav_row = make_submenu(
+            "Favorite Animations",
+            "Quick-play your starred animations.",
+            "npc_spawned_anim_favorites_" + std::to_string(idx));
+        fav_row.right_text = std::to_string(fav_count);
+        p.rows.push_back(std::move(fav_row));
+    }
+
+    {
+        MenuRow all_row = make_submenu(
+            "Search All Curated Presets (Press /)",
+            "Browse or live-search all curated animations for this NPC.",
+            "npc_spawned_anim_all_" + std::to_string(idx));
+        all_row.right_text = std::to_string(anims::kCuratedAnimPresets.size());
+        p.rows.push_back(std::move(all_row));
+    }
+
+    p.rows.push_back(make_section("CATEGORIES"));
+
+    for (const auto& cat : anims::kCuratedAnimCategories) {
+        std::size_t cat_count = 0u;
+
+        for (const auto& preset : anims::kCuratedAnimPresets) {
+            if (std::string_view(preset.category_id) == cat.id) {
+                ++cat_count;
+            }
+        }
+
+        MenuRow row = make_submenu(
+            cat.label,
+            cat.description,
+            "npc_spawned_anim_cat_" + std::to_string(idx) + "_" + cat.id);
+
+        row.right_text = std::to_string(cat_count);
+        p.rows.push_back(std::move(row));
+    }
+
+    p.rows.push_back(make_section("PLAYBACK FLAGS & OPTIONS"));
+
+    p.rows.push_back(make_toggle(
+        "Loop Animation",
+        "Sets AF_LOOPING for scripted dict+clip animations.",
+        opts.loop,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.loop = v;
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Hold Last Frame",
+        "Sets AF_HOLD_LAST_FRAME when the scripted clip finishes.",
+        opts.hold_last_frame,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.hold_last_frame = v;
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Upper Body Only",
+        "Sets AF_UPPERBODY for scripted clips.",
+        opts.upper_body,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.upper_body = v;
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Movable / Secondary Slot",
+        "Sets AF_SECONDARY for scripted clips.",
+        opts.movable,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.movable = v;
+        }));
+
+    p.rows.push_back(make_float_slider(
+        "Playback Speed",
+        "Scripted animation playback rate multiplier.",
+        anims::sanitize_playback_rate(opts.playback_rate),
+        anims::kMinPlaybackRate,
+        anims::kMaxPlaybackRate,
+        0.25f,
+        "%.2fx",
+        [this](float v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.playback_rate =
+                anims::sanitize_playback_rate(v);
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Curated Play Mode: At Position",
+        "Uses the NPC's current position for curated scenarios.",
+        opts.use_at_position,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.use_at_position = v;
+        }));
+
+    p.rows.push_back(make_toggle(
+        "Play Enter Transition",
+        "Plays the entry transition for curated scenarios.",
+        opts.play_enter_anim,
+        [this](bool v) {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            anim_opts_.play_enter_anim = v;
+        }));
+
+    p.rows.push_back(make_section("CUSTOM ANIM DICT & CLIP"));
+
+    p.rows.push_back(make_text_input(
+        "Set Anim Dict (Name or 0xHEX)",
+        "Anim dictionary name or hash.",
+        "Anim Dict name or 0xHEX:",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!anims::parse_hash_or_name_u32(val, h)) {
+                notify("Invalid anim dict input");
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                anim_custom_dict_input_ = val;
+            }
+
+            notify("Anim Dict set: " + val);
+        },
+        custom_dict.empty() ? "SET DICT" : custom_dict));
+
+    p.rows.push_back(make_text_input(
+        "Set Anim Clip (Name or 0xHEX)",
+        "Animation clip name or hash.",
+        "Anim Clip name or 0xHEX:",
+        [this](const std::string& val) {
+            uint32_t h = 0u;
+            if (!anims::parse_hash_or_name_u32(val, h)) {
+                notify("Invalid anim clip input");
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                anim_custom_clip_input_ = val;
+            }
+
+            notify("Anim Clip set: " + val);
+        },
+        custom_clip.empty() ? "SET CLIP" : custom_clip));
+
+    p.rows.push_back(make_action(
+        "Play Custom Dict + Clip",
+        "Streams the configured animation dictionary and plays it on this NPC.",
+        [this, idx]() {
+            std::string d;
+            std::string c;
+
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                d = anim_custom_dict_input_;
+                c = anim_custom_clip_input_;
+            }
+
+            request_spawned_npc_anim_playback(idx, d, c);
+        },
+        "PLAY"));
+
+    return p;
+}
+
+MenuPage Trainer::build_spawned_npc_anim_favorites_page(std::size_t idx) {
+    std::vector<std::string> fav_ids;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_ids = anim_favorites_.ids();
+    }
+
+    MenuPage p{};
+    p.id = "npc_spawned_anim_favorites_" + std::to_string(idx);
+    p.subtitle = "NPC FAVORITE ANIMATIONS";
+    p.searchable = true;
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        const bool is_fav =
+            std::find(fav_ids.begin(), fav_ids.end(), preset.id) != fav_ids.end();
+
+        if (!is_fav) continue;
+
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Play on this NPC | Key: ") + preset.raw_key,
+            [this, idx, preset]() {
+                enqueue([this, idx, preset]() {
+                    if (idx >= spawned_npcs_.size()) {
+                        notify("Spawned NPC no longer exists");
+                        return;
+                    }
+
+                    const auto ped = spawned_npcs_[idx].handle;
+                    if (!ped.valid()) {
+                        notify("Invalid NPC handle");
+                        return;
+                    }
+
+                    anims::AnimPlaybackOptions opts{};
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        opts = anim_opts_;
+                        anim_last_played_label_ = preset.display_name;
+                    }
+
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("NPC Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+
+        row.starred = true;
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") +
+                   preset.display_name);
+        };
+
+        p.rows.push_back(std::move(row));
+    }
+
+    if (fav_ids.empty()) {
+        p.rows.push_back(make_action(
+            "No favorites yet",
+            "Favorite a preset in the curated animation browser.",
+            []() {},
+            "EMPTY"));
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_spawned_npc_anim_all_page(std::size_t idx) {
+    anims::AnimFavorites fav_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_copy = anim_favorites_;
+    }
+
+    MenuPage p{};
+    p.id = "npc_spawned_anim_all_" + std::to_string(idx);
+    p.subtitle = "ALL NPC ANIMATIONS";
+    p.searchable = true;
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Play on this NPC | Key: ") + preset.raw_key,
+            [this, idx, preset]() {
+                enqueue([this, idx, preset]() {
+                    if (idx >= spawned_npcs_.size()) {
+                        notify("Spawned NPC no longer exists");
+                        return;
+                    }
+
+                    const auto ped = spawned_npcs_[idx].handle;
+                    if (!ped.valid()) {
+                        notify("Invalid NPC handle");
+                        return;
+                    }
+
+                    anims::AnimPlaybackOptions opts{};
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        opts = anim_opts_;
+                        anim_last_played_label_ = preset.display_name;
+                    }
+
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("NPC Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+
+        row.starred = fav_copy.contains(preset.id);
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") +
+                   preset.display_name);
+        };
+
+        p.rows.push_back(std::move(row));
+    }
+
+    return p;
+}
+
+MenuPage Trainer::build_spawned_npc_anim_category_page(
+    std::size_t idx,
+    const std::string& category_id) {
+
+    const anims::CuratedAnimCategory* cat = nullptr;
+
+    for (const auto& c : anims::kCuratedAnimCategories) {
+        if (category_id == c.id) {
+            cat = &c;
+            break;
+        }
+    }
+
+    anims::AnimFavorites fav_copy;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        fav_copy = anim_favorites_;
+    }
+
+    MenuPage p{};
+    p.id = "npc_spawned_anim_cat_" + std::to_string(idx) + "_" + category_id;
+    p.subtitle = cat ? cat->subtitle : "NPC ANIMATIONS";
+    p.searchable = true;
+
+    for (const auto& preset : anims::kCuratedAnimPresets) {
+        if (category_id != preset.category_id) continue;
+
+        MenuRow row = make_action(
+            preset.display_name,
+            std::string("Play on this NPC | Key: ") + preset.raw_key,
+            [this, idx, preset]() {
+                enqueue([this, idx, preset]() {
+                    if (idx >= spawned_npcs_.size()) {
+                        notify("Spawned NPC no longer exists");
+                        return;
+                    }
+
+                    const auto ped = spawned_npcs_[idx].handle;
+                    if (!ped.valid()) {
+                        notify("Invalid NPC handle");
+                        return;
+                    }
+
+                    anims::AnimPlaybackOptions opts{};
+                    {
+                        std::lock_guard<std::mutex> lk(state_mutex_);
+                        opts = anim_opts_;
+                        anim_last_played_label_ = preset.display_name;
+                    }
+
+                    anims::play_curated_anim(inv_, ped, preset, opts);
+                    notify(std::string("NPC Anim: ") + preset.display_name);
+                });
+            },
+            preset.tag);
+
+        row.starred = fav_copy.contains(preset.id);
+        row.on_secondary = [this, preset]() {
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                added = anim_favorites_.toggle(preset.id);
+            }
+            notify(std::string(added ? "Favorited: " : "Unfavorited: ") +
+                   preset.display_name);
+        };
+
+        p.rows.push_back(std::move(row));
+    }
+
+    return p;
+}
+
 void Trainer::append_streamed_pack_controls(MenuPage& page) {
     anims::AnimPlaybackOptions opts{};
     {
@@ -25600,6 +26287,141 @@ MenuPage Trainer::build_self_anim_custom_page() {
     return p;
 }
 
+MenuPage Trainer::build_spawned_npc_anim_custom_page(std::size_t idx) {
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
+    const auto assets = custom_anim_catalog_.assets();
+
+    MenuPage p{};
+    p.id = "npc_spawned_anim_custom_" + std::to_string(idx);
+    p.subtitle = "NPC CUSTOM STREAMED PACKS";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops the active scripted animation on this spawned NPC.",
+        [this, idx]() {
+            enqueue([this, idx]() {
+                if (idx >= spawned_npcs_.size()) {
+                    notify("Spawned NPC no longer exists");
+                    return;
+                }
+
+                const auto ped = spawned_npcs_[idx].handle;
+
+                if (spawned_npc_anim_target_.valid() &&
+                    handles_equal(spawned_npc_anim_target_, ped)) {
+                    const auto remove_dict = [this](uint32_t dh) {
+                        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+                    };
+
+                    anims::release_anim_dict(
+                        spawned_npc_anim_request_, remove_dict);
+                    spawned_npc_anim_request_ = {};
+                    spawned_npc_anim_target_ = {};
+                }
+
+                if (ped.valid()) {
+                    anims::stop_active_animation(
+                        inv_, ped, spawned_npc_anim_request_);
+                }
+
+                notify("Stopped NPC animation");
+            });
+        },
+        "STOP"));
+
+    append_streamed_pack_controls(p);
+
+    std::size_t dicts = 0u;
+    std::size_t graphs = 0u;
+    std::size_t filters = 0u;
+
+    for (const auto& asset : assets) {
+        if (asset.kind == custom_anims::kKindClipDict) {
+            ++dicts;
+        } else if (asset.kind == custom_anims::kKindNetworkDef) {
+            ++graphs;
+        } else if (asset.kind == custom_anims::kKindFrameFilter) {
+            ++filters;
+        }
+    }
+
+    if (assets.empty()) {
+        p.rows.push_back(make_action(
+            "Drop .zcd / .mrf files into mods/stream/addon/",
+            "vise-vfs publishes streamed clip dictionaries, MoVE AnimGraphs, and frame filters on the host event bus.",
+            []() {},
+            "INFO"));
+        return p;
+    }
+
+    if (dicts > 0u) {
+        p.rows.push_back(make_section("CLIP DICTIONARIES (.zcd)"));
+
+        for (const auto& asset : assets) {
+            if (asset.kind != custom_anims::kKindClipDict) {
+                continue;
+            }
+
+            const std::string label =
+                asset.name.empty() ? format_hash32(asset.hash32) : asset.name;
+
+            if (asset.clips.empty()) {
+                p.rows.push_back(make_action(
+                    label,
+                    "No parsed clips. Dict hash " + format_hash32(asset.hash32) +
+                        " strIdx " + std::to_string(asset.str_index),
+                    []() {},
+                    format_hash32(asset.hash32)));
+                continue;
+            }
+
+            MenuRow row = make_submenu(
+                label,
+                std::to_string(asset.clips.size()) + " clip(s). Dict hash " +
+                    format_hash32(asset.hash32),
+                "npc_spawned_anim_zcd_" + std::to_string(idx) + "_" +
+                    anim_hash_token(asset.hash32));
+
+            row.right_text = std::to_string(asset.clips.size());
+            p.rows.push_back(std::move(row));
+        }
+    }
+
+    auto push_info = [&](const custom_anims::CustomAnimAsset& asset) {
+        const std::string label =
+            asset.name.empty() ? format_hash32(asset.hash32) : asset.name;
+
+        p.rows.push_back(make_action(
+            label,
+            "hash " + format_hash32(asset.hash32) + "  strIdx " +
+                std::to_string(asset.str_index) +
+                (asset.path.empty() ? std::string{} : "  " + asset.path),
+            []() {},
+            asset.addon ? "ADDON" : "OVERRIDE"));
+    };
+
+    if (graphs > 0u) {
+        p.rows.push_back(make_section("MOVE ANIMGRAPHS (.mrf)"));
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindNetworkDef) {
+                push_info(asset);
+            }
+        }
+    }
+
+    if (filters > 0u) {
+        p.rows.push_back(make_section("FRAME FILTERS (.zfd)"));
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindFrameFilter) {
+                push_info(asset);
+            }
+        }
+    }
+
+    return p;
+}
+
 MenuPage Trainer::build_self_anim_zcd_page(const std::string& menu_id) {
     (void)custom_anim_catalog_.refresh_from_vfs_dll();
     uint32_t wanted = 0u;
@@ -25669,6 +26491,122 @@ MenuPage Trainer::build_self_anim_zcd_page(const std::string& menu_id) {
             },
             "PLAY"));
     }
+    return p;
+}
+
+MenuPage Trainer::build_spawned_npc_anim_zcd_page(
+    std::size_t idx,
+    const std::string& menu_id) {
+
+    (void)custom_anim_catalog_.refresh_from_vfs_dll();
+
+    uint32_t wanted = 0u;
+    constexpr std::string_view prefix = "npc_spawned_anim_zcd_";
+
+    const auto first_separator = menu_id.find('_', prefix.size());
+    const bool have_hash =
+        first_separator != std::string::npos &&
+        parse_anim_hash_token(menu_id.substr(first_separator + 1), wanted);
+
+    const auto assets = custom_anim_catalog_.assets();
+    const custom_anims::CustomAnimAsset* found = nullptr;
+
+    if (have_hash) {
+        for (const auto& asset : assets) {
+            if (asset.kind == custom_anims::kKindClipDict &&
+                asset.hash32 == wanted) {
+                found = &asset;
+                break;
+            }
+        }
+    }
+
+    MenuPage p{};
+    p.id = menu_id;
+    p.subtitle =
+        found != nullptr && !found->name.empty()
+            ? found->name
+            : "NPC CUSTOM CLIP DICT";
+    p.searchable = true;
+
+    p.rows.push_back(make_action(
+        "Stop Animation / Clear Tasks",
+        "Stops the active scripted animation on this spawned NPC.",
+        [this, idx]() {
+            enqueue([this, idx]() {
+                if (idx >= spawned_npcs_.size()) {
+                    notify("Spawned NPC no longer exists");
+                    return;
+                }
+
+                const auto ped = spawned_npcs_[idx].handle;
+
+                if (spawned_npc_anim_target_.valid() &&
+                    handles_equal(spawned_npc_anim_target_, ped)) {
+                    const auto remove_dict = [this](uint32_t dh) {
+                        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+                    };
+
+                    anims::release_anim_dict(
+                        spawned_npc_anim_request_, remove_dict);
+                    spawned_npc_anim_request_ = {};
+                    spawned_npc_anim_target_ = {};
+                }
+
+                if (ped.valid()) {
+                    anims::stop_active_animation(
+                        inv_, ped, spawned_npc_anim_request_);
+                }
+
+                notify("Stopped NPC animation");
+            });
+        },
+        "STOP"));
+
+    append_streamed_pack_controls(p);
+
+    if (found == nullptr) {
+        p.rows.push_back(make_action(
+            "Clip dictionary is no longer registered",
+            "The streamed pack disappeared from the vise-vfs catalog.",
+            []() {},
+            "MISSING"));
+        return p;
+    }
+
+    const std::string dict_key =
+        anim_play_key(found->name, found->hash32);
+
+    if (found->clips.empty()) {
+        p.rows.push_back(make_action(
+            dict_key,
+            "No parsed clips. Dict hash " + format_hash32(found->hash32),
+            []() {},
+            format_hash32(found->hash32)));
+        return p;
+    }
+
+    for (const auto& clip : found->clips) {
+        const std::string clip_key = anim_play_key(clip.name, clip.hash32);
+        const std::string clip_label =
+            clip.name.empty() ? clip_key : clip.name;
+
+        p.rows.push_back(make_action(
+            clip_label,
+            "Play on this NPC. Clip hash " + format_hash32(clip.hash32) +
+                "  duration " + std::to_string(clip.duration) + "s",
+            [this, idx, dict_key, clip_key, clip_label]() {
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    anim_last_played_label_ = dict_key + " / " + clip_label;
+                }
+
+                request_spawned_npc_anim_playback(
+                    idx, dict_key, clip_key);
+            },
+            "PLAY"));
+    }
+
     return p;
 }
 
