@@ -1805,7 +1805,8 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
                 float ui_scale = 1.0f,
                 const FallbackGlyphProvider* fb = nullptr,
                 bool top = false,
-                bool telemetry_shown = false) {
+                bool telemetry_shown = false,
+                bool perf_hud_shown = false) {
     if (text.empty() || remaining_sec <= 0.0) {
         return;
     }
@@ -1827,8 +1828,10 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
     const float margin = std::clamp(0.055f * screen_h, 32.0f, 64.0f);
     const float top_margin = snap_px(8.0f * s);
     const float telemetry_clearance = snap_px(58.0f * s);
+    const float perf_hud_clearance = snap_px(58.0f * s);
     const float y0 = snap_px(top
-        ? (telemetry_shown ? telemetry_clearance : top_margin)
+        ? (telemetry_shown ? telemetry_clearance
+                           : (perf_hud_shown ? perf_hud_clearance : top_margin))
         : screen_h - margin - pill_h);
     const float y1 = y0 + pill_h;
     const float x1 = x0 + pill_w;
@@ -3415,12 +3418,7 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             draw_telemetry_hud(dl, screen_w, screen_h, f_body, f_bold, hud, smoothed_fps_,
                                open_, panel.menu_x, panel.menu_y, panel.menu_w, pal, hud_scale, bg_opacity, fb);
         }
-        const bool top_toast_visible =
-            hud.save_warning != SaveWarning::none ||
-            (hud.save_warning == SaveWarning::none && !hud.animal_hint.empty());
-
-        if (settings_.show_perf_hud &&
-            (settings_.show_telemetry_hud || !top_toast_visible)) {
+        if (settings_.show_perf_hud) {
             draw_perf_hud(dl, screen_w, screen_h, f_bold, hud, smoothed_fps_,
                           open_, panel.menu_x, panel.menu_y, panel.menu_w,
                           settings_.show_telemetry_hud, pal, hud_scale, bg_opacity, fb);
@@ -4142,14 +4140,16 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const double opacity = hud.save_warning_opacity_sec > 0.0 ? hud.save_warning_opacity_sec : 1.0;
         draw_toast(dl, screen_w, screen_h, f_body, warning, opacity,
                    warning_palette, hud_scale, fb, true,
-                   settings_.show_telemetry_hud);
+                   settings_.show_telemetry_hud,
+                   settings_.show_perf_hud);
     }
     if (!hud.animal_hint.empty()) {
         const std::string hint = global_menu_i18n().translate(hud.animal_hint);
         draw_toast(dl, screen_w, screen_h, f_body, hint, 1.0, pal,
                    hud_scale, fb,
                    hud.save_warning == SaveWarning::none,
-                   settings_.show_telemetry_hud);
+                   settings_.show_telemetry_hud,
+                   settings_.show_perf_hud);
     }
 }
 
