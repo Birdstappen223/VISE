@@ -26198,6 +26198,21 @@ MenuPage Trainer::build_spawned_npc_anim_all_page(std::size_t idx) {
                         anim_last_played_label_ = preset.display_name;
                     }
 
+                    if (spawned_npc_anim_target_.valid() &&
+                        handles_equal(spawned_npc_anim_target_, ped)) {
+                        anims::stop_active_animation(
+                            inv_, ped, spawned_npc_anim_request_);
+
+                        const auto remove_dict = [this](uint32_t dh) {
+                            inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+                        };
+
+                        anims::release_anim_dict(
+                            spawned_npc_anim_request_, remove_dict);
+                        spawned_npc_anim_request_ = {};
+                        spawned_npc_anim_target_ = {};
+                    }
+
                     anims::play_curated_anim(inv_, ped, preset, opts);
                     notify(std::string("NPC Anim: ") + preset.display_name);
                 });
@@ -26270,6 +26285,21 @@ MenuPage Trainer::build_spawned_npc_anim_category_page(
                         std::lock_guard<std::mutex> lk(state_mutex_);
                         opts = anim_opts_;
                         anim_last_played_label_ = preset.display_name;
+                    }
+
+                    if (spawned_npc_anim_target_.valid() &&
+                        handles_equal(spawned_npc_anim_target_, ped)) {
+                        anims::stop_active_animation(
+                            inv_, ped, spawned_npc_anim_request_);
+
+                        const auto remove_dict = [this](uint32_t dh) {
+                            inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+                        };
+
+                        anims::release_anim_dict(
+                            spawned_npc_anim_request_, remove_dict);
+                        spawned_npc_anim_request_ = {};
+                        spawned_npc_anim_target_ = {};
                     }
 
                     anims::play_curated_anim(inv_, ped, preset, opts);
