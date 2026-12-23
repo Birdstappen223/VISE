@@ -7480,6 +7480,7 @@ void Trainer::delete_all_spawned_npcs() {
         }
 
         std::size_t deleted = 0;
+        std::size_t failed = 0;
 
         const auto npcs_to_delete = spawned_npcs_snapshot();
 
@@ -7519,6 +7520,7 @@ void Trainer::delete_all_spawned_npcs() {
             inv_.call<void>(natives::hash::DELETE_PED, &aligned);
 
             if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc.handle)) {
+                ++failed;
                 continue;
             }
 
@@ -7536,7 +7538,14 @@ void Trainer::delete_all_spawned_npcs() {
             ++deleted;
         }
 
-        notify("Deleted " + std::to_string(deleted) + " spawned NPC(s)");
+        std::string message =
+            "Deleted " + std::to_string(deleted) + " spawned NPC(s)";
+
+        if (failed > 0) {
+            message += "; failed to delete " + std::to_string(failed) + " NPC(s)";
+        }
+
+        notify(message);
     });
 }
 
