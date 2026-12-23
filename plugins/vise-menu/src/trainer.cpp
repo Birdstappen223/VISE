@@ -7502,6 +7502,14 @@ void Trainer::delete_all_spawned_npcs() {
             }
 
             if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc.handle)) {
+                std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
+                spawned_npcs_.erase(
+                    std::remove_if(
+                        spawned_npcs_.begin(), spawned_npcs_.end(),
+                        [&](const TrackedNpc& tracked) {
+                            return handles_equal(tracked.handle, npc.handle);
+                        }),
+                    spawned_npcs_.end());
                 continue;
             }
 

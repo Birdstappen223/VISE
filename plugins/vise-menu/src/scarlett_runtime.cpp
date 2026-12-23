@@ -1237,112 +1237,6 @@ uintptr_t find_current_script_program(uintptr_t base, int32_t& out_slot) noexcep
     return prog;
 }
 
-void diagnose_tls_programs(uintptr_t base) noexcept {
-    char line[256]{};
-
-    OutputDebugStringA("\n[VISE TLS DIAG] Begin ped-token scan\n");
-
-    constexpr uint32_t kRecStride = 136u;
-
-    struct TypeRangeEntry {
-        uintptr_t mod;
-        uint64_t reserved;
-        uint32_t base_token;
-        uint32_t end_token;
-    };
-    static_assert(sizeof(TypeRangeEntry) == 24u);
-
-    for (int32_t slot = 0; slot < 128; ++slot) {
-        const uintptr_t blk = read_tls_block(slot);
-        if (blk == 0u) {
-            continue;
-        }
-
-        const uintptr_t prog = program_via_tls_slot(base, slot);
-        if (prog == 0u) {
-            continue;
-        }
-
-        uint32_t count = 0u;
-        uintptr_t tab = 0u;
-
-        if (!safe_read(prog + 0x144u, count) ||
-            !safe_read(prog + 0x148u, tab) ||
-            count == 0u || count > 64u || tab < 0x10000u) {
-            continue;
-        }
-
-        uint32_t total_records = 0u;
-        bool found = false;
-
-        for (uint32_t i = 0u; i < count; ++i) {
-            TypeRangeEntry e{};
-
-            if (!safe_read_bytes(
-                    tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
-                    &e, sizeof(e))) {
-                continue;
-            }
-
-            if (e.mod < 0x10000u || e.end_token <= e.base_token ||
-                (e.end_token - e.base_token) > 200000u) {
-                continue;
-            }
-
-            uintptr_t recs = 0u;
-            if (!safe_read(e.mod + 0x30u, recs) || recs < 0x10000u) {
-                continue;
-            }
-
-            const uint32_t record_count = e.end_token - e.base_token;
-            total_records += record_count;
-
-            for (uint32_t t = 0u; t < record_count; ++t) {
-                uint64_t hash = 0u;
-                const uintptr_t address =
-                    recs + static_cast<uintptr_t>(t) * kRecStride + 0x10u;
-
-                if (!safe_read(address, hash)) {
-                    break;
-                }
-
-                if (hash == kPedTaskTypeHash) {
-                    std::snprintf(
-                        line, sizeof(line),
-                        "[VISE TLS DIAG] PED FOUND slot=%d prog=0x%llX token=%u range=%u records=%u\n",
-                        slot,
-                        static_cast<unsigned long long>(prog),
-                        e.base_token + t,
-                        i,
-                        total_records);
-
-                    OutputDebugStringA(line);
-                    found = true;
-                    break;
-                }
-            }
-
-            if (found) {
-                break;
-            }
-        }
-
-        if (!found) {
-            std::snprintf(
-                line, sizeof(line),
-                "[VISE TLS DIAG] no PED slot=%d prog=0x%llX ranges=%u records=%u\n",
-                slot,
-                static_cast<unsigned long long>(prog),
-                count,
-                total_records);
-
-            OutputDebugStringA(line);
-        }
-    }
-
-    OutputDebugStringA("[VISE TLS DIAG] End ped-token scan\n");
-}
-
 uintptr_t resolve_strong_handle(int32_t preferred_slot, uint32_t handle) noexcept {
     if (handle == 0u) {
         return 0u;
@@ -4681,12 +4575,6 @@ bool submit_ped_create_task(const natives::Invoker& inv,
     const uint32_t ped_token =
         resolve_task_token_or_lender(base, kPedTaskTypeHash, slot, prog, ranges, lender);
     if (ped_token == 0u) {
-        static bool diagnosed = false;
-        if (!diagnosed) {
-            diagnosed = true;
-            diagnose_tls_programs(base);
-        }
-
          format_no_token_reason(out_reason, slot, prog, ranges);
          return false;
     }

@@ -1415,6 +1415,21 @@ std::string zh_menu_fields(std::string_view key) {
     if (key == "SPAWNED NPCS")
         return "已生成的 NPC";
 
+    if (key == "Spawn Quick Picks")
+        return "快速生成选项";
+
+    if (key == "Search All NPCs")
+        return "搜索所有 NPC";
+
+    if (key == "Browse Categories")
+        return "浏览类别";
+
+    if (key == "Custom NPC (Name / 0xHash)")
+        return "自定义 NPC（名称 / 0xHash）";
+
+    if (key == "Spawned NPCs")
+        return "已生成的 NPC";
+
     if (key == "NPC SPAWNER CATEGORIES")
         return "NPC 生成器类别";
 

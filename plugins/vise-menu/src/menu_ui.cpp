@@ -3415,7 +3415,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
             draw_telemetry_hud(dl, screen_w, screen_h, f_body, f_bold, hud, smoothed_fps_,
                                open_, panel.menu_x, panel.menu_y, panel.menu_w, pal, hud_scale, bg_opacity, fb);
         }
-        if (settings_.show_perf_hud) {
+        const bool top_toast_visible =
+            hud.save_warning != SaveWarning::none ||
+            (hud.save_warning == SaveWarning::none && !hud.animal_hint.empty());
+
+        if (settings_.show_perf_hud &&
+            (settings_.show_telemetry_hud || !top_toast_visible)) {
             draw_perf_hud(dl, screen_w, screen_h, f_bold, hud, smoothed_fps_,
                           open_, panel.menu_x, panel.menu_y, panel.menu_w,
                           settings_.show_telemetry_hud, pal, hud_scale, bg_opacity, fb);
