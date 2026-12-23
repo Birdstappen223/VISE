@@ -1804,7 +1804,8 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
                 double remaining_sec, const ThemePalette& pal,
                 float ui_scale = 1.0f,
                 const FallbackGlyphProvider* fb = nullptr,
-                bool top = false) {
+                bool top = false,
+                bool telemetry_shown = false) {
     if (text.empty() || remaining_sec <= 0.0) {
         return;
     }
@@ -1824,7 +1825,11 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
 
     const float x0 = snap_px((screen_w - pill_w) * 0.5f);
     const float margin = std::clamp(0.055f * screen_h, 32.0f, 64.0f);
-    const float y0 = snap_px(top ? 8.0f : screen_h - margin - pill_h);
+    const float top_margin = snap_px(8.0f * s);
+    const float telemetry_clearance = snap_px(58.0f * s);
+    const float y0 = snap_px(top
+        ? (telemetry_shown ? telemetry_clearance : top_margin)
+        : screen_h - margin - pill_h);
     const float y1 = y0 + pill_h;
     const float x1 = x0 + pill_w;
 
@@ -4099,10 +4104,14 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                                    IM_COL32_WHITE, label.c_str(), 0.f, fb);
                     dl->PopClipRect();
                     dl->AddRect({px,py}, {px+pw,iy+ph}, IM_COL32(255,255,255,48));
-                    // Wine's compact overlay window must contain both panels.
+                    // Wine's compact overlay window must contain the menu, hint panel, and preview.
                     const float x0 = std::min(menu_x, px);
-                    last_menu_bounds_ = MenuPanelBounds{x0, menu_y, std::max(menu_x+exact_w, px+pw)-x0,
-                                                         std::max(exact_h,bar_h+ph)};
+                    last_menu_bounds_ = MenuPanelBounds{
+                        x0,
+                        menu_y,
+                        std::max(menu_x + exact_w, px + pw) - x0,
+                        std::max(exact_h, bar_h + ph)
+                    };
                 }
             }
         }
@@ -4126,12 +4135,16 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                 ? "Story save submitted while disguised. Restore your protagonist before saving again."
                 : "NPC disguise active. Restore your original protagonist before saving.");
         const double opacity = hud.save_warning_opacity_sec > 0.0 ? hud.save_warning_opacity_sec : 1.0;
-        draw_toast(dl, screen_w, screen_h, f_body, warning, opacity, warning_palette, hud_scale, fb, true);
+        draw_toast(dl, screen_w, screen_h, f_body, warning, opacity,
+                   warning_palette, hud_scale, fb, true,
+                   settings_.show_telemetry_hud);
     }
     if (!hud.animal_hint.empty()) {
         const std::string hint = global_menu_i18n().translate(hud.animal_hint);
-        draw_toast(dl, screen_w, screen_h, f_body, hint, 1.0, pal, hud_scale, fb,
-                   hud.save_warning == SaveWarning::none);
+        draw_toast(dl, screen_w, screen_h, f_body, hint, 1.0, pal,
+                   hud_scale, fb,
+                   hud.save_warning == SaveWarning::none,
+                   settings_.show_telemetry_hud);
     }
 }
 

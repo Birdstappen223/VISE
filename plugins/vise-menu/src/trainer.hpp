@@ -1569,6 +1569,7 @@ private:
     MenuPage build_spawned_npc_anim_zcd_page(
         std::size_t idx,
         const std::string& menu_id);
+    std::vector<TrackedNpc> spawned_npcs_snapshot() const;
     MenuPage build_self_core_stats_page();
     MenuPage build_training_page(const std::string& menu_id);
     MenuPage build_sandbox_page(const std::string& menu_id);
@@ -1931,6 +1932,7 @@ private:
     vise::NativeHandle last_spawned_veh_{};
     vise::NativeHandle diag_last_veh_{};
     std::vector<TrackedBodyguard> bodyguards_;
+    mutable std::mutex spawned_npcs_mutex_;
     std::vector<TrackedNpc> spawned_npcs_;
     std::size_t bodyguard_model_cursor_ = 0u;
     std::atomic<std::size_t> bodyguard_count_cached_{0u};

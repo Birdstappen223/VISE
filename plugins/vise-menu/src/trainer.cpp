@@ -1580,24 +1580,41 @@ void Trainer::on_script_tick(double dt_seconds) {
                 }
             }
         };
-        if (pending_spawn_.elapsed_sec + safe_dt > 8.0) discard_unfinished_garage_spawn();
+        bool obj_task_retired = true;
+        bool morph_task_retired = true;
+        bool bg_task_retired = true;
+
         if (pending_obj_spawn_.elapsed_sec + safe_dt > 8.0) {
-            (void)scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task);
+            obj_task_retired =
+                scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task);
         }
         if (pending_ped_morph_.elapsed_sec + safe_dt > 8.0) {
-            (void)scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task);
+            morph_task_retired =
+                scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task);
         }
         if (pending_bg_spawn_.elapsed_sec + safe_dt > 8.0) {
-            (void)scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
+            bg_task_retired =
+                scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
+        }
+
+        if (pending_spawn_.phase != SpawnPhase::Idle &&
+            pending_spawn_.elapsed_sec + safe_dt > 8.0) {
+            discard_unfinished_garage_spawn();
         }
         expire_pending(pending_spawn_, SpawnPhase::Idle);
+
         if (prop_set_playback_.active()) {
             advance_object_spawn(ped, safe_dt);
-        } else {
+        } else if (obj_task_retired) {
             expire_pending(pending_obj_spawn_, ObjectSpawnPhase::Idle);
         }
-        expire_pending(pending_ped_morph_, PedMorphPhase::Idle);
-        expire_pending(pending_bg_spawn_, BodyguardSpawnPhase::Idle);
+
+        if (morph_task_retired) {
+            expire_pending(pending_ped_morph_, PedMorphPhase::Idle);
+        }
+        if (bg_task_retired) {
+            expire_pending(pending_bg_spawn_, BodyguardSpawnPhase::Idle);
+        }
         perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
         const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
         std::lock_guard<std::mutex> hlk(hud_mutex_);
@@ -1611,6 +1628,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         hud_.tick_hz = static_cast<float>(ps.tick_hz);
         diag_.natives_ready = true;
         diag_.in_vehicle = false;
+
         return;
     }
 
@@ -6351,6 +6369,7 @@ void Trainer::park_live_async_tasks() noexcept {
     (void)scarlett::retire_async_entity_task(pending_weapon_.give_task);
     (void)scarlett::retire_async_entity_task(pending_obj_spawn_.spawn_task);
     (void)scarlett::retire_async_entity_task(pending_ped_morph_.spawn_task);
+    (void)scarlett::retire_async_entity_task(pending_npc_spawn_.spawn_task);
     (void)scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
     (void)scarlett::retire_async_entity_task(pending_wardrobe_op_.give_task);
 }
@@ -7321,32 +7340,35 @@ void Trainer::prune_invalid_spawned_npcs() {
         return;
     }
 
+{
+    std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
     spawned_npcs_.erase(
         std::remove_if(spawned_npcs_.begin(), spawned_npcs_.end(),
-                       [this](const TrackedNpc& npc) {
-                           return !npc.handle.valid() ||
-                                  !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc.handle);
+                       [](const TrackedNpc& npc) {
+                           return !npc.handle.valid();
                        }),
         spawned_npcs_.end());
+}
 }
 
 void Trainer::delete_spawned_npc(std::size_t idx) {
     enqueue([this, idx]() {
         //prune_invalid_spawned_npcs();
 
-        if (idx >= spawned_npcs_.size()) {
+        const auto spawned_npcs = spawned_npcs_snapshot();
+        if (idx >= spawned_npcs.size()) {
             notify("Spawned NPC no longer exists");
             return;
         }
 
+        const auto target = spawned_npcs[idx];
+
         if (pending_outfit_strip_.phase == OutfitStripPhase::WaitingRequest &&
             pending_outfit_strip_.target_is_spawned_npc &&
-            handles_equal(pending_outfit_strip_.ped, spawned_npcs_[idx].handle)) {
+            handles_equal(pending_outfit_strip_.ped, target.handle)) {
             notify("Wait for this NPC's outfit request to finish");
             return;
         }
-
-        const auto target = spawned_npcs_[idx];
         const auto cancel_spawned_npc_animation = [this, &target]() {
             if (!spawned_npc_anim_target_.valid() ||
                 !handles_equal(spawned_npc_anim_target_, target.handle)) {
@@ -7389,9 +7411,17 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
         }
 
         if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target.handle)) {
-            cancel_spawned_npc_animation();
-            spawned_npcs_.erase(spawned_npcs_.begin() +
-                                static_cast<std::ptrdiff_t>(idx));
+             cancel_spawned_npc_animation();
+            {
+                std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
+                spawned_npcs_.erase(
+                    std::remove_if(
+                        spawned_npcs_.begin(), spawned_npcs_.end(),
+                        [&target](const TrackedNpc& tracked) {
+                            return handles_equal(tracked.handle, target.handle);
+                        }),
+                    spawned_npcs_.end());
+            }
             notify("NPC no longer exists");
             return;
         }
@@ -7404,14 +7434,22 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
         natives::AlignedHandle aligned(target.handle);
         inv_.call<void>(natives::hash::DELETE_PED, &aligned);
 
-        if (aligned.to_handle().valid()) {
-            notify("NPC deletion may have failed");
-        } else {
-            notify("NPC deleted successfully");
+        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target.handle)) {
+            notify("NPC deletion failed; NPC remains tracked");
+            return;
         }
-        
-        spawned_npcs_.erase(spawned_npcs_.begin() +
-                            static_cast<std::ptrdiff_t>(idx));
+
+        {
+            std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
+            spawned_npcs_.erase(
+                std::remove_if(
+                    spawned_npcs_.begin(), spawned_npcs_.end(),
+                    [&target](const TrackedNpc& tracked) {
+                        return handles_equal(tracked.handle, target.handle);
+                    }),
+                spawned_npcs_.end());
+        }
+
         notify("Deleted NPC: " + target.label);
     });
 }
@@ -7426,9 +7464,26 @@ void Trainer::delete_all_spawned_npcs() {
             return;
         }
 
+        if (spawned_npc_anim_target_.valid()) {
+            anims::stop_active_animation(
+                inv_,
+                spawned_npc_anim_target_,
+                spawned_npc_anim_request_);
+
+            const auto remove_dict = [this](uint32_t dh) {
+                inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+            };
+
+            anims::release_anim_dict(spawned_npc_anim_request_, remove_dict);
+            spawned_npc_anim_request_ = {};
+            spawned_npc_anim_target_ = {};
+        }
+
         std::size_t deleted = 0;
 
-        for (const auto& npc : spawned_npcs_) {
+        const auto npcs_to_delete = spawned_npcs_snapshot();
+
+        for (const auto& npc : npcs_to_delete) {
             const auto player_ped = get_player_ped();
 
             if (!npc.handle.valid() ||
@@ -7455,10 +7510,24 @@ void Trainer::delete_all_spawned_npcs() {
             natives::AlignedHandle aligned(npc.handle);
             inv_.call<void>(natives::hash::DELETE_PED, &aligned);
 
+            if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc.handle)) {
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
+                spawned_npcs_.erase(
+                    std::remove_if(
+                        spawned_npcs_.begin(), spawned_npcs_.end(),
+                        [&](const TrackedNpc& tracked) {
+                            return handles_equal(tracked.handle, npc.handle);
+                        }),
+                    spawned_npcs_.end());
+            }
+
             ++deleted;
         }
 
-        spawned_npcs_.clear();
         notify("Deleted " + std::to_string(deleted) + " spawned NPC(s)");
     });
 }
@@ -21276,10 +21345,16 @@ void Trainer::advance_npc_spawn(vise::NativeHandle ped, double dt) {
                         npc_ped, true, true);
 
       //prune_invalid_spawned_npcs();//
-        spawned_npcs_.push_back(
-            TrackedNpc{npc_ped, pending_npc_spawn_.label});
+        std::size_t tracked_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
+            spawned_npcs_.push_back(
+                TrackedNpc{npc_ped, pending_npc_spawn_.label});
+            tracked_count = spawned_npcs_.size();
+        }
+
         abort_spawn("Spawned NPC: " + pending_npc_spawn_.label +
-                    " (tracked: " + std::to_string(spawned_npcs_.size()) + ")");
+                    " (tracked: " + std::to_string(tracked_count) + ")");
     }
 }
 
@@ -21562,6 +21637,11 @@ MenuPage Trainer::build_npc_spawn_category_page(std::size_t category_idx) {
     return p;
 }
 
+std::vector<Trainer::TrackedNpc> Trainer::spawned_npcs_snapshot() const {
+    std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
+    return spawned_npcs_;
+}
+
 MenuPage Trainer::build_spawned_npcs_page() {
     MenuPage p{};
     p.id = "npc_spawned";
@@ -21569,6 +21649,8 @@ MenuPage Trainer::build_spawned_npcs_page() {
     p.searchable = true;
 
     //prune_invalid_spawned_npcs();
+
+    const auto spawned_npcs = spawned_npcs_snapshot();
 
     p.rows.push_back(make_action(
         "Delete All Spawned NPCs",
@@ -21578,7 +21660,7 @@ MenuPage Trainer::build_spawned_npcs_page() {
         },
         "DEL ALL"));
 
-    if (spawned_npcs_.empty()) {
+    if (spawned_npcs.empty()) {
         p.rows.push_back(make_action(
             "No Spawned NPCs",
             "Spawn an NPC first to see it listed here.",
@@ -21588,10 +21670,10 @@ MenuPage Trainer::build_spawned_npcs_page() {
     }
 
     p.rows.push_back(make_section(
-        "TRACKED NPCS (" + std::to_string(spawned_npcs_.size()) + ")"));
+        "TRACKED NPCS (" + std::to_string(spawned_npcs.size()) + ")"));
 
-    for (std::size_t i = 0; i < spawned_npcs_.size(); ++i) {
-        const std::string label = spawned_npcs_[i].label;
+    for (std::size_t i = 0; i < spawned_npcs.size(); ++i) {
+        const std::string label = spawned_npcs[i].label;
 
         p.rows.push_back(make_submenu(
             label,
@@ -21607,7 +21689,9 @@ MenuPage Trainer::build_spawned_npc_page(std::size_t idx) {
     p.id = "npc_spawned_npc_" + std::to_string(idx);
     p.subtitle = "SPAWNED NPC";
 
-    if (idx >= spawned_npcs_.size()) {
+    const auto spawned_npcs = spawned_npcs_snapshot();
+
+    if (idx >= spawned_npcs.size()) {
         p.rows.push_back(make_action(
             "NPC no longer tracked",
             "Return to the spawned NPC list.",
@@ -21616,7 +21700,7 @@ MenuPage Trainer::build_spawned_npc_page(std::size_t idx) {
         return p;
     }
 
-    const std::string label = spawned_npcs_[idx].label;
+    const std::string label = spawned_npcs[idx].label;
     p.subtitle = label;
 
     p.rows.push_back(make_submenu(
@@ -21645,7 +21729,8 @@ MenuPage Trainer::build_spawned_npc_outfit_page(std::size_t idx) {
     p.subtitle = "NPC OUTFIT CUSTOMIZER";
     p.searchable = true;
 
-    if (idx >= spawned_npcs_.size()) {
+    const auto spawned_npcs = spawned_npcs_snapshot();
+    if (idx >= spawned_npcs.size()) {
         p.rows.push_back(make_action(
             "NPC no longer tracked",
             "Return to the spawned NPC list.",
@@ -21684,6 +21769,12 @@ void Trainer::delete_nearby_npc(std::size_t idx) {
         }
         if (!target.handle.valid()) {
             notify("Target NPC handle invalid");
+            return;
+        }
+        if (pending_outfit_strip_.phase == OutfitStripPhase::WaitingRequest &&
+            pending_outfit_strip_.target_is_spawned_npc &&
+            handles_equal(pending_outfit_strip_.ped, target.handle)) {
+            notify("Wait for this NPC's outfit request to finish");
             return;
         }
         // Strict safety guard: NEVER allow deleting player ped, preserved original protagonist, or story partner!
@@ -22418,8 +22509,7 @@ void Trainer::advance_outfit_strip(vise::NativeHandle ped, double dt) {
     pending_outfit_strip_.elapsed_sec += dt;
     vise::NativeHandle target = pending_outfit_strip_.ped.valid() ? pending_outfit_strip_.ped : ped;
     const bool ped_ok = target.valid() &&
-        (pending_outfit_strip_.target_is_spawned_npc ||
-        inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target));
+        inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target);
     const bool timed_out = pending_outfit_strip_.elapsed_sec > 8.0;
     if (!ped_ok || timed_out) {
         log(VISE_LOG_WARN, timed_out
@@ -22982,7 +23072,14 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
             stripped.applied ? 1 : 0,
             stripped.request_pending ? 1 : 0);
         if (stripped.request_pending) {
-            release_pending_outfit_strip();
+            if (pending_outfit_strip_.phase != OutfitStripPhase::Idle) {
+                inv_.call<void>(
+                    natives::hash::RELEASE_OUTFIT_COLLECTION,
+                    stripped.collection);
+                notify("Another outfit request is still pending");
+                return;
+            }
+
             pending_outfit_strip_.phase = OutfitStripPhase::WaitingRequest;
             pending_outfit_strip_.collection = stripped.collection;
             pending_outfit_strip_.ped = ped;
@@ -23025,12 +23122,13 @@ void Trainer::remove_spawned_npc_wardrobe_tag(
             return;
         }
 
-        if (idx >= spawned_npcs_.size()) {
+        const auto spawned_npcs = spawned_npcs_snapshot();
+        if (idx >= spawned_npcs.size()) {
             notify("NPC no longer tracked");
             return;
         }
 
-        const auto target = spawned_npcs_[idx].handle;
+        const auto target = spawned_npcs[idx].handle;
 
         if (!target.valid()) {
             notify("Invalid NPC handle");
@@ -25092,12 +25190,13 @@ void Trainer::request_spawned_npc_anim_playback(
     }
 
     enqueue([this, idx, dict_hash, clip_hash, dict_input, clip_input, opts]() {
-        if (idx >= spawned_npcs_.size()) {
+        const auto spawned_npcs = spawned_npcs_snapshot();
+        if (idx >= spawned_npcs.size()) {
             notify("Spawned NPC no longer exists");
             return;
         }
 
-        const auto ped = spawned_npcs_[idx].handle;
+        const auto ped = spawned_npcs[idx].handle;
         if (!ped.valid()) {
             notify("Invalid spawned NPC handle");
             return;
@@ -25730,28 +25829,24 @@ MenuPage Trainer::build_spawned_npc_anim_page(std::size_t idx) {
         "Stops the active scripted animation on this spawned NPC.",
         [this, idx]() {
             enqueue([this, idx]() {
-                if (idx >= spawned_npcs_.size()) {
+                const auto spawned_npcs = spawned_npcs_snapshot();
+                if (idx >= spawned_npcs.size()) {
                     notify("Spawned NPC no longer exists");
                     return;
                 }
 
-                const auto ped = spawned_npcs_[idx].handle;
-
-                if (spawned_npc_anim_target_.valid() &&
-                    handles_equal(spawned_npc_anim_target_, ped)) {
-                    const auto remove_dict = [this](uint32_t dh) {
-                        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
-                    };
-
-                    anims::release_anim_dict(
-                        spawned_npc_anim_request_, remove_dict);
-                    spawned_npc_anim_request_ = {};
-                    spawned_npc_anim_target_ = {};
-                }
-
+                const auto ped = spawned_npcs[idx].handle;
                 if (ped.valid()) {
-                    anims::stop_active_animation(
-                        inv_, ped, spawned_npc_anim_request_);
+                    if (spawned_npc_anim_target_.valid() &&
+                        handles_equal(spawned_npc_anim_target_, ped)) {
+                        anims::stop_active_animation(
+                            inv_, ped, spawned_npc_anim_request_);
+                        spawned_npc_anim_request_ = {};
+                        spawned_npc_anim_target_ = {};
+                    } else {
+                        anims::AnimRequestState no_request{};
+                        anims::stop_active_animation(inv_, ped, no_request);
+                    }
                 }
 
                 notify("Stopped NPC animation");
@@ -25963,12 +26058,13 @@ MenuPage Trainer::build_spawned_npc_anim_favorites_page(std::size_t idx) {
             std::string("Play on this NPC | Key: ") + preset.raw_key,
             [this, idx, preset]() {
                 enqueue([this, idx, preset]() {
-                    if (idx >= spawned_npcs_.size()) {
+                    const auto spawned_npcs = spawned_npcs_snapshot();
+                    if (idx >= spawned_npcs.size()) {
                         notify("Spawned NPC no longer exists");
                         return;
                     }
 
-                    const auto ped = spawned_npcs_[idx].handle;
+                    const auto ped = spawned_npcs[idx].handle;
                     if (!ped.valid()) {
                         notify("Invalid NPC handle");
                         return;
@@ -25979,6 +26075,21 @@ MenuPage Trainer::build_spawned_npc_anim_favorites_page(std::size_t idx) {
                         std::lock_guard<std::mutex> lk(state_mutex_);
                         opts = anim_opts_;
                         anim_last_played_label_ = preset.display_name;
+                    }
+
+                    if (spawned_npc_anim_target_.valid() &&
+                        handles_equal(spawned_npc_anim_target_, ped)) {
+                        anims::stop_active_animation(
+                            inv_, ped, spawned_npc_anim_request_);
+
+                        const auto remove_dict = [this](uint32_t dh) {
+                            inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+                        };
+
+                        anims::release_anim_dict(
+                            spawned_npc_anim_request_, remove_dict);
+                        spawned_npc_anim_request_ = {};
+                        spawned_npc_anim_target_ = {};
                     }
 
                     anims::play_curated_anim(inv_, ped, preset, opts);
@@ -26030,12 +26141,13 @@ MenuPage Trainer::build_spawned_npc_anim_all_page(std::size_t idx) {
             std::string("Play on this NPC | Key: ") + preset.raw_key,
             [this, idx, preset]() {
                 enqueue([this, idx, preset]() {
-                    if (idx >= spawned_npcs_.size()) {
-                        notify("Spawned NPC no longer exists");
-                        return;
-                    }
+                const auto spawned_npcs = spawned_npcs_snapshot();
+                if (idx >= spawned_npcs.size()) {
+                    notify("Spawned NPC no longer exists");
+                    return;
+                }
 
-                    const auto ped = spawned_npcs_[idx].handle;
+                const auto ped = spawned_npcs[idx].handle;
                     if (!ped.valid()) {
                         notify("Invalid NPC handle");
                         return;
@@ -26103,12 +26215,13 @@ MenuPage Trainer::build_spawned_npc_anim_category_page(
             std::string("Play on this NPC | Key: ") + preset.raw_key,
             [this, idx, preset]() {
                 enqueue([this, idx, preset]() {
-                    if (idx >= spawned_npcs_.size()) {
+                    const auto spawned_npcs = spawned_npcs_snapshot();
+                    if (idx >= spawned_npcs.size()) {
                         notify("Spawned NPC no longer exists");
                         return;
                     }
 
-                    const auto ped = spawned_npcs_[idx].handle;
+                    const auto ped = spawned_npcs[idx].handle;
                     if (!ped.valid()) {
                         notify("Invalid NPC handle");
                         return;
@@ -26301,28 +26414,25 @@ MenuPage Trainer::build_spawned_npc_anim_custom_page(std::size_t idx) {
         "Stops the active scripted animation on this spawned NPC.",
         [this, idx]() {
             enqueue([this, idx]() {
-                if (idx >= spawned_npcs_.size()) {
+                const auto spawned_npcs = spawned_npcs_snapshot();
+                if (idx >= spawned_npcs.size()) {
                     notify("Spawned NPC no longer exists");
                     return;
                 }
 
-                const auto ped = spawned_npcs_[idx].handle;
-
-                if (spawned_npc_anim_target_.valid() &&
-                    handles_equal(spawned_npc_anim_target_, ped)) {
-                    const auto remove_dict = [this](uint32_t dh) {
-                        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
-                    };
-
-                    anims::release_anim_dict(
-                        spawned_npc_anim_request_, remove_dict);
-                    spawned_npc_anim_request_ = {};
-                    spawned_npc_anim_target_ = {};
-                }
+                const auto ped = spawned_npcs[idx].handle;
 
                 if (ped.valid()) {
-                    anims::stop_active_animation(
-                        inv_, ped, spawned_npc_anim_request_);
+                    if (spawned_npc_anim_target_.valid() &&
+                        handles_equal(spawned_npc_anim_target_, ped)) {
+                        anims::stop_active_animation(
+                            inv_, ped, spawned_npc_anim_request_);
+                        spawned_npc_anim_request_ = {};
+                        spawned_npc_anim_target_ = {};
+                    } else {
+                        anims::AnimRequestState no_request{};
+                        anims::stop_active_animation(inv_, ped, no_request);
+                    }
                 }
 
                 notify("Stopped NPC animation");
@@ -26534,28 +26644,25 @@ MenuPage Trainer::build_spawned_npc_anim_zcd_page(
         "Stops the active scripted animation on this spawned NPC.",
         [this, idx]() {
             enqueue([this, idx]() {
-                if (idx >= spawned_npcs_.size()) {
+                const auto spawned_npcs = spawned_npcs_snapshot();
+                if (idx >= spawned_npcs.size()) {
                     notify("Spawned NPC no longer exists");
                     return;
                 }
 
-                const auto ped = spawned_npcs_[idx].handle;
-
-                if (spawned_npc_anim_target_.valid() &&
-                    handles_equal(spawned_npc_anim_target_, ped)) {
-                    const auto remove_dict = [this](uint32_t dh) {
-                        inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
-                    };
-
-                    anims::release_anim_dict(
-                        spawned_npc_anim_request_, remove_dict);
-                    spawned_npc_anim_request_ = {};
-                    spawned_npc_anim_target_ = {};
-                }
+                const auto ped = spawned_npcs[idx].handle;
 
                 if (ped.valid()) {
-                    anims::stop_active_animation(
-                        inv_, ped, spawned_npc_anim_request_);
+                    if (spawned_npc_anim_target_.valid() &&
+                        handles_equal(spawned_npc_anim_target_, ped)) {
+                        anims::stop_active_animation(
+                            inv_, ped, spawned_npc_anim_request_);
+                        spawned_npc_anim_request_ = {};
+                        spawned_npc_anim_target_ = {};
+                    } else {
+                        anims::AnimRequestState no_request{};
+                        anims::stop_active_animation(inv_, ped, no_request);
+                    }
                 }
 
                 notify("Stopped NPC animation");

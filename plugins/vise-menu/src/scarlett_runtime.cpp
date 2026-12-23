@@ -4021,6 +4021,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         uint32_t range_index = 0u;
         uint32_t next_token = 0u;
         bool token_valid = false;
+        bool scan_incomplete = false;
     };
     static ScanCursor s_cursor{};
     if (!s_cursor.active || s_cursor.prog != prog || s_cursor.tab != tab ||
@@ -4037,7 +4038,6 @@ uint32_t find_script_task_token_diag(uintptr_t base,
     constexpr uint32_t kBatchCount = 8u;
     static std::array<uint8_t, kBatchCount * kRecStride> buf{};
     uint32_t batches = 0u;
-    bool scan_incomplete = false;
     const uint32_t range_limit = std::min<uint32_t>(count, 64u);
 
     for (uint32_t i = s_cursor.range_index; i < range_limit; ++i) {
@@ -4052,7 +4052,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         TypeRangeEntry e{};
         if (!safe_read_bytes(tab + static_cast<uintptr_t>(i) * sizeof(TypeRangeEntry),
                      &e, sizeof(e))) {
-            scan_incomplete = true;
+            s_cursor.scan_incomplete = true;
             s_cursor.token_valid = false;
              continue;
         }
@@ -4064,7 +4064,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         }
         uintptr_t recs = 0u;
         if (!safe_read_bytes(e.mod + 0x30u, &recs, sizeof(recs))) {
-            scan_incomplete = true;
+            s_cursor.scan_incomplete = true;
             s_cursor.token_valid = false;
             continue;
         }
@@ -4090,7 +4090,7 @@ uint32_t find_script_task_token_diag(uintptr_t base,
             const uintptr_t blk =
                 recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
             if (!safe_read_bytes(blk, buf.data(), static_cast<size_t>(n) * kRecStride)) {
-                scan_incomplete = true;
+                s_cursor.scan_incomplete = true;
 
                 // Fall back to individual hash reads for this batch.
                  for (uint32_t t = 0u; t < n; ++t) {
@@ -4129,10 +4129,10 @@ uint32_t find_script_task_token_diag(uintptr_t base,
         s_cursor.token_valid = false;
         s_cursor.range_index = i + 1u;
     }
-    s_cursor = {};
-    if (!scan_incomplete) {
+    if (!s_cursor.scan_incomplete) {
         s_absent = AbsentScan{prog, tab, count, type_hash, true};
     }
+    s_cursor = {};
     return 0u;
     }
 
@@ -4181,6 +4181,7 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
     constexpr uint32_t kBatchCount = 128u;
     static std::array<uint8_t, kBatchCount * kRecStride> buf{};
     uint32_t found = 0u;
+    bool scan_incomplete = false;
 
     for (uint32_t i = 0u; i < count && i < 64u && found == 0u; ++i) {
         struct TypeRangeEntry {
@@ -4208,6 +4209,7 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
             const uintptr_t blk =
                 recs + static_cast<uintptr_t>(first - e.base_token) * static_cast<uintptr_t>(kRecStride);
             if (!safe_read_bytes_cached(blk, buf.data(), static_cast<size_t>(n) * kRecStride, region_cache)) {
+                scan_incomplete = true;
                 break;
             }
             for (uint32_t t = 0u; t < n; ++t) {
@@ -4220,17 +4222,17 @@ uint32_t scan_program_task_token(uintptr_t prog, uint64_t type_hash) noexcept {
             }
         }
     }
-
     try {
-        if (s_known.size() > 256u) {
-            s_known.clear();
+        if (!scan_incomplete) {
+            if (s_known.size() > 256u) {
+                s_known.clear();
+            }
+            s_known.push_back(TokenEntry{prog, type_hash, found});
         }
-        s_known.push_back(TokenEntry{prog, type_hash, found});
     } catch (...) {
     }
     return found;
 }
-
 // Find an imported or shared runtime script program that owns a token for `type_hash`.
 uintptr_t find_lender_program(uintptr_t prog, uint64_t type_hash) noexcept {
     if (prog < 0x10000u || type_hash == 0u) {

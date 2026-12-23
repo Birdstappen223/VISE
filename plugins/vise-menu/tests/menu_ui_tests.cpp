@@ -9132,6 +9132,12 @@ struct TrainerTestAccess {
         }
     }
 
+    static std::size_t bookmark_count(const Trainer& trainer) {
+        std::lock_guard<std::mutex> lk(trainer.state_mutex_);
+        return trainer.settings_store_.bookmarks().size();
+    }
+
+
     static bool is_original_hidden(const Trainer& trainer) noexcept {
         return trainer.original_protagonist_hidden_;
     }
@@ -11185,6 +11191,9 @@ void test_wave10_blips_firstperson_hotkey_and_npc_inspector() {
 
         TrainerTestAccess::seed_bookmark(trainer, 10.0f, 20.0f, 30.0f, "Vice Pier");
         TrainerTestAccess::seed_bookmark(trainer, 40.0f, 50.0f, 60.0f, "Ocean Beach");
+
+        CHECK(TrainerTestAccess::bookmark_count(trainer) == 2u);
+
         trainer.on_script_tick(0.016);
         CHECK(mock.live_blips.empty()); // Still OFF
 

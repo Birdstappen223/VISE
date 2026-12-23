@@ -82,7 +82,7 @@ enum class ReplacedPedAction : std::uint8_t {
 
 // Cold script-task token scans walk up to 200k records. One script tick may
 // only consume this many 64-record batches; the cursor resumes next tick.
-inline constexpr std::uint32_t kScriptTokenScanBatchesPerCall = 256u;
+inline constexpr std::uint32_t kScriptTokenScanBatchesPerCall = 64u;
 
 struct TokenCacheEntry {
     std::uintptr_t prog = 0u;
