@@ -1017,6 +1017,7 @@ private:
         Idle,
         WaitingModel,
         WaitingSpawnTask,
+        Aborting,
     };
 
     struct AsyncNpcSpawn {
@@ -1026,6 +1027,7 @@ private:
         vise::Vec3 spawn_pos{};
         float spawn_heading = 0.0f;
         scarlett::AsyncEntityTask spawn_task{};
+        std::string abort_message;
         double elapsed_sec = 0.0;
         double poll_timer_sec = 0.0;
     };

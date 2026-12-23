@@ -21252,19 +21252,49 @@ void Trainer::advance_npc_spawn(vise::NativeHandle ped, double dt) {
     pending_npc_spawn_.elapsed_sec += dt;
     pending_npc_spawn_.poll_timer_sec += dt;
 
-    auto abort_spawn = [&](const std::string& msg) {
-        if (!scarlett::retire_async_entity_task(pending_npc_spawn_.spawn_task)) {
-            return;
-        }
+    auto finish_abort = [&]() {
+        const std::string message = pending_npc_spawn_.abort_message;
+
         if (pending_npc_spawn_.model_hash != 0u) {
             inv_.call<void>(natives::hash::SET_MODEL_AS_NO_LONGER_NEEDED,
                             pending_npc_spawn_.model_hash);
         }
+
         pending_npc_spawn_ = {};
-        if (!msg.empty()) {
-            notify(msg);
+
+        if (!message.empty()) {
+            notify(message);
         }
     };
+
+    auto abort_spawn = [&](const std::string& msg) {
+        pending_npc_spawn_.phase = NpcSpawnPhase::Aborting;
+        pending_npc_spawn_.abort_message = msg;
+
+        if (scarlett::retire_async_entity_task(pending_npc_spawn_.spawn_task)) {
+            finish_abort();
+        }
+    };
+
+    if (pending_npc_spawn_.phase == NpcSpawnPhase::Aborting) {
+        vise::NativeHandle late_npc{};
+        bool refused = false;
+
+        const int poll = scarlett::poll_async_entity_task(
+            pending_npc_spawn_.spawn_task, late_npc, refused);
+
+        if (poll == 0) {
+            return;
+        }
+
+        if (poll > 0 && late_npc.valid() &&
+            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, late_npc)) {
+            inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, late_npc);
+        }
+
+        finish_abort();
+        return;
+    }
 
     if (pending_npc_spawn_.elapsed_sec > 12.0) {
         abort_spawn("NPC spawn timed out: " + pending_npc_spawn_.label);
