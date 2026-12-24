@@ -2481,7 +2481,8 @@ void OverlayD3D11::thread_main() {
                 dt_sec,
                 [&](art::Picture pic, float x, float y, float w, float h) {
                     return pictures.draw(d3d.render_device(), dl, pic, x, y, w, h);
-                });
+                },
+                d3d.mode == RenderMode::HwndFallback);
 
             ImGui::Render();
             in_imgui_frame = false;

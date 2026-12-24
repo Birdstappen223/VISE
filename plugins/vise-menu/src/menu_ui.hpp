@@ -576,7 +576,9 @@ public:
     // Renders the menu + toast + optional speedometer + optional telemetry HUD onto ImDrawList.
     void render(ImDrawList* dl, float screen_w, float screen_h,
                 ImFont* title_font, ImFont* body_font, ImFont* bold_font,
-                const HudState& hud, float dt_sec, const art::DrawPicture& draw_picture = {});
+                const HudState& hud, float dt_sec,
+                const art::DrawPicture& draw_picture = {},
+                bool compact_overlay = false);
 
     [[nodiscard]] const std::string& current_menu_id() const noexcept { return current_menu_id_; }
     [[nodiscard]] int selected_index() const noexcept { return selected_index_; }
@@ -651,6 +653,7 @@ private:
     std::string toast_text_;
     double toast_remaining_sec_ = 0.0;
     MenuPanelBounds last_menu_bounds_{};
+    MenuPanelBounds last_animal_hint_bounds_{};
     float last_bounds_screen_w_ = 0.0f;
     float last_bounds_screen_h_ = 0.0f;
     std::atomic<std::uint8_t> active_gamepad_kind_{static_cast<std::uint8_t>(GamepadKind::None)};

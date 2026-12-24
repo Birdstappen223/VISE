@@ -1806,7 +1806,13 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
                 const FallbackGlyphProvider* fb = nullptr,
                 bool top = false,
                 bool telemetry_shown = false,
-                bool perf_hud_shown = false) {
+                bool perf_hud_shown = false,
+                float center_x = -1.0f,
+                float max_width = 0.0f,
+                MenuPanelBounds* bounds_out = nullptr) {
+    if (bounds_out != nullptr) {
+        *bounds_out = {};
+    }
     if (text.empty() || remaining_sec <= 0.0) {
         return;
     }
@@ -1814,7 +1820,13 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
     const float s = sanitize_ui_scale(ui_scale);
     const float alpha = static_cast<float>(std::clamp(remaining_sec / 0.45, 0.0, 1.0));
     const float font_size = std::clamp(0.021f * screen_h * s, 12.0f, 30.0f);
-    const float max_text_w = std::clamp(screen_w * 0.42f * s, 220.0f, std::max(220.0f, screen_w - 64.0f));
+    float max_text_w = std::clamp(screen_w * 0.42f * s, 220.0f,
+                                  std::max(220.0f, screen_w - 64.0f));
+    if (max_width > 0.0f) {
+        const float available_text_w =
+            std::max(1.0f, max_width - snap_px(40.0f * s) - 4.0f);
+        max_text_w = std::min(max_text_w, available_text_w);
+    }
     std::string toast_scratch;
     const char* display_text = resolve_display_text(text, body_font, toast_scratch);
     const ImVec2 sz = measure_utf8_text(body_font, font_size, display_text, max_text_w, fb);
@@ -1824,7 +1836,11 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
     const float pill_w = snap_px(sz.x + pad_x * 2.0f + 4.0f);
     const float pill_h = snap_px(sz.y + pad_y * 2.0f);
 
-    const float x0 = snap_px((screen_w - pill_w) * 0.5f);
+    const float toast_center_x =
+        (center_x >= 0.0f && std::isfinite(center_x))
+            ? center_x
+            : screen_w * 0.5f;
+    const float x0 = snap_px(toast_center_x - pill_w * 0.5f);
     const float margin = std::clamp(0.055f * screen_h, 32.0f, 64.0f);
     const float top_margin = snap_px(8.0f * s);
     const float telemetry_clearance = snap_px(58.0f * s);
@@ -1835,6 +1851,15 @@ void draw_toast(ImDrawList* dl, float screen_w, float screen_h,
         : screen_h - margin - pill_h);
     const float y1 = y0 + pill_h;
     const float x1 = x0 + pill_w;
+
+    if (top && bounds_out != nullptr) {
+        *bounds_out = MenuPanelBounds{
+            x0 - 2.0f,
+            y0,
+            pill_w + 4.0f,
+            pill_h + 4.0f,
+        };
+    }
 
     dl->AddRectFilled(
         ImVec2(x0 - 2.0f, y0 + 2.0f),
@@ -2279,38 +2304,73 @@ bool MenuUi::has_visible_content(const HudState& hud) const noexcept {
 }
 
 MenuPanelBounds MenuUi::menu_panel_bounds(float screen_w, float screen_h) const noexcept {
-    if (!std::isfinite(screen_w) || !std::isfinite(screen_h) || screen_w <= 16.0f || screen_h <= 16.0f) {
+    if (!std::isfinite(screen_w) || !std::isfinite(screen_h) ||
+        screen_w <= 16.0f || screen_h <= 16.0f) {
         return {};
     }
 
-    if (open_ && last_menu_bounds_.width > 0.0f && last_menu_bounds_.height > 0.0f &&
+    const bool cached_screen_matches =
         std::fabs(last_bounds_screen_w_ - screen_w) < 1.0f &&
-        std::fabs(last_bounds_screen_h_ - screen_h) < 1.0f) {
-        return last_menu_bounds_;
+        std::fabs(last_bounds_screen_h_ - screen_h) < 1.0f;
+
+    MenuPanelBounds bounds{};
+
+    if (open_ && last_menu_bounds_.width > 0.0f &&
+        last_menu_bounds_.height > 0.0f && cached_screen_matches) {
+        bounds = last_menu_bounds_;
+    } else {
+        const bool show_filter =
+            text_input_active_ || is_page_searchable() ||
+            filter_active_ || !filter_text_.empty();
+
+        const MenuLayout layout =
+            compute_menu_layout(settings_, screen_w, screen_h, show_filter);
+
+        const float ui_scale = layout.scale;
+        const float menu_w = layout.menu_w;
+        const float menu_x = layout.menu_x;
+        const float menu_y = layout.menu_y;
+        const float header_h = layout.header_h;
+        const float sub_h = layout.sub_h;
+        const float filter_h = layout.filter_h;
+        const float row_h = layout.row_h;
+        const float footer_h = layout.footer_h;
+
+        const int row_count = filtered_indices_.empty()
+            ? (active_page_.rows.empty() ? kMaxVisibleRows : 1)
+            : std::min(static_cast<int>(filtered_indices_.size()), kMaxVisibleRows);
+
+        const float list_h = static_cast<float>(std::max(row_count, 1)) * row_h;
+        const float est_desc_h = snap_px(
+            std::clamp(0.085f * std::min(screen_h, 1080.0f), 58.0f, 96.0f) * ui_scale);
+
+        const float total_h = header_h + sub_h + filter_h + list_h +
+            footer_h + snap_px(5.0f * ui_scale) + est_desc_h;
+
+        const float clamped_w = std::clamp(
+            menu_w, 16.0f, std::max(16.0f, screen_w - menu_x));
+        const float clamped_h = std::clamp(
+            total_h, 16.0f, std::max(16.0f, screen_h - menu_y));
+
+        bounds = MenuPanelBounds{menu_x, menu_y, clamped_w, clamped_h};
     }
 
-    const bool show_filter = text_input_active_ || is_page_searchable() || filter_active_ || !filter_text_.empty();
-    const MenuLayout layout = compute_menu_layout(settings_, screen_w, screen_h, show_filter);
-    const float ui_scale = layout.scale;
-    const float menu_w = layout.menu_w;
-    const float menu_x = layout.menu_x;
-    const float menu_y = layout.menu_y;
-    const float header_h = layout.header_h;
-    const float sub_h = layout.sub_h;
-    const float filter_h = layout.filter_h;
-    const float row_h = layout.row_h;
-    const float footer_h = layout.footer_h;
+    if (cached_screen_matches &&
+        last_animal_hint_bounds_.width > 0.0f &&
+        last_animal_hint_bounds_.height > 0.0f) {
+        const float x0 = std::min(bounds.x, last_animal_hint_bounds_.x);
+        const float y0 = std::min(bounds.y, last_animal_hint_bounds_.y);
+        const float x1 = std::max(
+            bounds.x + bounds.width,
+            last_animal_hint_bounds_.x + last_animal_hint_bounds_.width);
+        const float y1 = std::max(
+            bounds.y + bounds.height,
+            last_animal_hint_bounds_.y + last_animal_hint_bounds_.height);
 
-    const int row_count = filtered_indices_.empty()
-        ? (active_page_.rows.empty() ? kMaxVisibleRows : 1)
-        : std::min(static_cast<int>(filtered_indices_.size()), kMaxVisibleRows);
-    const float list_h = static_cast<float>(std::max(row_count, 1)) * row_h;
-    const float est_desc_h = snap_px(std::clamp(0.085f * std::min(screen_h, 1080.0f), 58.0f, 96.0f) * ui_scale);
-    const float total_h = header_h + sub_h + filter_h + list_h + footer_h + snap_px(5.0f * ui_scale) + est_desc_h;
+        bounds = MenuPanelBounds{x0, y0, x1 - x0, y1 - y0};
+    }
 
-    const float clamped_w = std::clamp(menu_w, 16.0f, std::max(16.0f, screen_w - menu_x));
-    const float clamped_h = std::clamp(total_h, 16.0f, std::max(16.0f, screen_h - menu_y));
-    return MenuPanelBounds{menu_x, menu_y, clamped_w, clamped_h};
+    return bounds;
 }
 
 void MenuUi::set_active_gamepad(GamepadKind kind,
@@ -3356,7 +3416,8 @@ void MenuUi::nav_back() {
 
 void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                     ImFont* title_font, ImFont* body_font, ImFont* bold_font,
-                    const HudState& hud, float dt_sec, const art::DrawPicture& draw_picture) {
+                    const HudState& hud, float dt_sec,
+                    const art::DrawPicture& draw_picture, bool compact_overlay) {
     if (!dl || !std::isfinite(screen_w) || !std::isfinite(screen_h) ||
         screen_w <= 16.0f || screen_h <= 16.0f) {
         return;
@@ -4143,14 +4204,34 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
                    settings_.show_telemetry_hud,
                    settings_.show_perf_hud);
     }
+    MenuPanelBounds animal_hint_bounds{};
+
+    float hint_center_x = screen_w * 0.5f;
+    float hint_max_width = 0.0f;
+
+    if (compact_overlay) {
+        const bool show_filter_bar = text_input_active_ || is_page_searchable() ||
+                                     filter_active_ || !filter_text_.empty();
+        const MenuLayout hint_layout =
+            compute_menu_layout(settings_, screen_w, screen_h, show_filter_bar);
+        hint_center_x = hint_layout.menu_x + hint_layout.menu_w * 0.5f;
+        hint_max_width = hint_layout.menu_w;
+    }
+
     if (!hud.animal_hint.empty()) {
         const std::string hint = global_menu_i18n().translate(hud.animal_hint);
         draw_toast(dl, screen_w, screen_h, f_body, hint, 1.0, pal,
                    hud_scale, fb,
                    hud.save_warning == SaveWarning::none,
                    settings_.show_telemetry_hud,
-                   settings_.show_perf_hud);
+                   settings_.show_perf_hud,
+                   compact_overlay ? hint_center_x : -1.0f,
+                   compact_overlay ? hint_max_width : 0.0f,
+                   &animal_hint_bounds);
     }
+    last_animal_hint_bounds_ = animal_hint_bounds;
+    last_bounds_screen_w_ = screen_w;
+    last_bounds_screen_h_ = screen_h;
 }
 
 namespace {

@@ -1430,6 +1430,9 @@ std::string zh_menu_fields(std::string_view key) {
     if (key == "Spawned NPCs")
         return "已生成的 NPC";
 
+    if (key == "NPC Spawner")
+        return "NPC 生成器";
+
     if (key == "NPC SPAWNER CATEGORIES")
         return "NPC 生成器类别";
 
