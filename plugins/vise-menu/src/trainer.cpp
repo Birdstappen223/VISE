@@ -5446,6 +5446,19 @@ void Trainer::apply_weapon_tick(vise::NativeHandle ped, double dt) {
         inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, hit_ent)) {
         remove_spawned_vehicle_blip(hit_ent);
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, hit_ent, true, true);
+        if (spawned_npc_anim_target_.valid() &&
+            handles_equal(spawned_npc_anim_target_, hit_ent)) {
+            anims::stop_active_animation(
+                inv_, hit_ent, spawned_npc_anim_request_);
+
+            const auto remove_dict = [this](uint32_t dh) {
+                inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+            };
+
+            anims::release_anim_dict(spawned_npc_anim_request_, remove_dict);
+            spawned_npc_anim_request_ = {};
+            spawned_npc_anim_target_ = {};
+        }
         inv_.call<void>(natives::hash::DELETE_ENTITY_DEFERRED, hit_ent);
         notify("Delete Gun: removed entity");
     }
@@ -7351,13 +7364,18 @@ void Trainer::prune_invalid_spawned_npcs() {
 }
 }
 
-void Trainer::delete_spawned_npc(std::size_t idx) {
-    enqueue([this, idx]() {
+void Trainer::delete_spawned_npc(std::size_t idx, vise::NativeHandle target_handle) {
+    enqueue([this, idx, target_handle]() {
         //prune_invalid_spawned_npcs();
 
         const auto spawned_npcs = spawned_npcs_snapshot();
         if (idx >= spawned_npcs.size()) {
             notify("Spawned NPC no longer exists");
+            return;
+        }
+
+        if (!handles_equal(spawned_npcs[idx].handle, target_handle)) {
+            notify("Spawned NPC changed; select it again");
             return;
         }
 
@@ -7369,10 +7387,15 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
             notify("Wait for this NPC's outfit request to finish");
             return;
         }
-        const auto cancel_spawned_npc_animation = [this, &target]() {
+        const auto cancel_spawned_npc_animation = [this, &target](bool stop_animation) {
             if (!spawned_npc_anim_target_.valid() ||
                 !handles_equal(spawned_npc_anim_target_, target.handle)) {
                 return;
+            }
+
+            if (stop_animation) {
+                anims::stop_active_animation(
+                    inv_, target.handle, spawned_npc_anim_request_);
             }
 
             const auto remove_dict = [this](uint32_t dh) {
@@ -7411,7 +7434,7 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
         }
 
         if (!inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target.handle)) {
-             cancel_spawned_npc_animation();
+             cancel_spawned_npc_animation(false);
             {
                 std::lock_guard<std::mutex> lock(spawned_npcs_mutex_);
                 spawned_npcs_.erase(
@@ -7426,7 +7449,7 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
             return;
         }
 
-        cancel_spawned_npc_animation();
+        cancel_spawned_npc_animation(true);
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY,
                         target.handle, true, true);
@@ -7434,7 +7457,7 @@ void Trainer::delete_spawned_npc(std::size_t idx) {
         natives::AlignedHandle aligned(target.handle);
         inv_.call<void>(natives::hash::DELETE_PED, &aligned);
 
-        if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, target.handle)) {
+        if (aligned.to_handle().valid()) {
             notify("NPC deletion failed; NPC remains tracked");
             return;
         }
@@ -7519,7 +7542,7 @@ void Trainer::delete_all_spawned_npcs() {
             natives::AlignedHandle aligned(npc.handle);
             inv_.call<void>(natives::hash::DELETE_PED, &aligned);
 
-            if (inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, npc.handle)) {
+            if (aligned.to_handle().valid()) {
                 ++failed;
                 continue;
             }
@@ -21747,6 +21770,7 @@ MenuPage Trainer::build_spawned_npc_page(std::size_t idx) {
         return p;
     }
 
+    const auto target_handle = spawned_npcs[idx].handle;
     const std::string label = spawned_npcs[idx].label;
     p.subtitle = label;
 
@@ -21762,8 +21786,14 @@ MenuPage Trainer::build_spawned_npc_page(std::size_t idx) {
     p.rows.push_back(make_action(
         "Delete NPC",
         "Delete this NPC from the world.",
-        [this, idx]() {
-            delete_spawned_npc(idx);
+        [this, idx, target_handle]() {
+            const auto current = spawned_npcs_snapshot();
+            if (idx >= current.size() ||
+                !handles_equal(current[idx].handle, target_handle)) {
+                notify("Spawned NPC changed; select it again");
+                return;
+            }
+            delete_spawned_npc(idx, target_handle);
         },
         "DELETE"));
 
@@ -21786,6 +21816,11 @@ MenuPage Trainer::build_spawned_npc_outfit_page(std::size_t idx) {
         return p;
     }
 
+    const auto target_handle = spawned_npcs[idx].handle;
+    if (!target_handle.valid()) {
+        return p;
+    }
+
     for (const auto& tag : kWardrobeStripTags) {
         const uint32_t h = tag.tag_hash;
         const std::string name = tag.display_name;
@@ -21793,8 +21828,8 @@ MenuPage Trainer::build_spawned_npc_outfit_page(std::size_t idx) {
         p.rows.push_back(make_action(
             "Remove " + name,
             std::string(tag.description),
-            [this, idx, h, name]() {
-                remove_spawned_npc_wardrobe_tag(idx, h, name);
+            [this, idx, target_handle, h, name]() {
+                remove_spawned_npc_wardrobe_tag(idx, target_handle, h, name);
             },
             tag.tag_name));
     }
@@ -21844,7 +21879,7 @@ void Trainer::delete_nearby_npc(std::size_t idx) {
             return;
         }
 
-        // Remove from tracked bodyguards if present.
+    // Remove from tracked bodyguards if present.
         const auto bg_before = bodyguards_.size();
         bodyguards_.erase(
             std::remove_if(bodyguards_.begin(), bodyguards_.end(),
@@ -21852,6 +21887,20 @@ void Trainer::delete_nearby_npc(std::size_t idx) {
             bodyguards_.end());
         if (bodyguards_.size() != bg_before) {
             bodyguard_count_cached_.store(bodyguards_.size(), std::memory_order_release);
+        }
+
+        if (spawned_npc_anim_target_.valid() &&
+            handles_equal(spawned_npc_anim_target_, target.handle)) {
+            anims::stop_active_animation(
+                inv_, target.handle, spawned_npc_anim_request_);
+
+            const auto remove_dict = [this](uint32_t dh) {
+                inv_.call<void>(natives::hash::REMOVE_ANIM_DICT, dh);
+            };
+
+            anims::release_anim_dict(spawned_npc_anim_request_, remove_dict);
+            spawned_npc_anim_request_ = {};
+            spawned_npc_anim_target_ = {};
         }
 
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, target.handle, true, true);
@@ -23153,7 +23202,10 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
 }
 
 void Trainer::remove_spawned_npc_wardrobe_tag(
-    std::size_t idx, uint32_t tag_hash, const std::string& label) {
+    std::size_t idx,
+    vise::NativeHandle target_handle,
+    uint32_t tag_hash,
+    const std::string& label) {
 
     if (tag_hash == 0u) {
         notify("Invalid wardrobe tag hash");
@@ -23163,15 +23215,16 @@ void Trainer::remove_spawned_npc_wardrobe_tag(
     const std::string resolved =
         label.empty() ? format_hash32(tag_hash) : label;
 
-    enqueue([this, idx, tag_hash, resolved]() {
+    enqueue([this, idx, target_handle, tag_hash, resolved]() {
         if (pending_outfit_strip_.phase != OutfitStripPhase::Idle) {
             notify("Another outfit request is still pending");
             return;
         }
 
         const auto spawned_npcs = spawned_npcs_snapshot();
-        if (idx >= spawned_npcs.size()) {
-            notify("NPC no longer tracked");
+        if (idx >= spawned_npcs.size() ||
+            !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+            notify("Spawned NPC changed; select it again");
             return;
         }
 
@@ -23207,7 +23260,6 @@ void Trainer::remove_spawned_npc_wardrobe_tag(
         }
 
         if (stripped.request_pending) {
-            
             pending_outfit_strip_.phase = OutfitStripPhase::WaitingRequest;
             pending_outfit_strip_.collection = stripped.collection;
             pending_outfit_strip_.ped = target;
@@ -25212,6 +25264,7 @@ void Trainer::request_custom_anim_playback(const std::string& dict_input,
 
 void Trainer::request_spawned_npc_anim_playback(
     std::size_t idx,
+    vise::NativeHandle target_handle,
     const std::string& dict_input,
     const std::string& clip_input) {
 
@@ -25236,10 +25289,11 @@ void Trainer::request_spawned_npc_anim_playback(
         anim_custom_clip_input_ = clip_input;
     }
 
-    enqueue([this, idx, dict_hash, clip_hash, dict_input, clip_input, opts]() {
+    enqueue([this, idx, target_handle, dict_hash, clip_hash, dict_input, clip_input, opts]() {
         const auto spawned_npcs = spawned_npcs_snapshot();
-        if (idx >= spawned_npcs.size()) {
-            notify("Spawned NPC no longer exists");
+        if (idx >= spawned_npcs.size() ||
+            !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+            notify("Spawned NPC changed; select it again");
             return;
         }
 
@@ -25871,14 +25925,21 @@ MenuPage Trainer::build_spawned_npc_anim_page(std::size_t idx) {
     p.subtitle = "NPC ANIMATION PLAYER";
     p.searchable = true;
 
+    const auto npc_snapshot = spawned_npcs_snapshot();
+    if (idx >= npc_snapshot.size()) return p;
+
+    const auto target_handle = npc_snapshot[idx].handle;
+    if (!target_handle.valid()) return p;
+
     p.rows.push_back(make_action(
         "Stop Animation / Clear Tasks",
         "Stops the active scripted animation on this spawned NPC.",
-        [this, idx]() {
-            enqueue([this, idx]() {
+        [this, idx, target_handle]() {
+            enqueue([this, idx, target_handle]() {
                 const auto spawned_npcs = spawned_npcs_snapshot();
-                if (idx >= spawned_npcs.size()) {
-                    notify("Spawned NPC no longer exists");
+                if (idx >= spawned_npcs.size() ||
+                    !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+                    notify("Spawned NPC changed; select it again");
                     return;
                 }
 
@@ -26065,7 +26126,7 @@ MenuPage Trainer::build_spawned_npc_anim_page(std::size_t idx) {
     p.rows.push_back(make_action(
         "Play Custom Dict + Clip",
         "Streams the configured animation dictionary and plays it on this NPC.",
-        [this, idx]() {
+        [this, idx, target_handle]() {
             std::string d;
             std::string c;
 
@@ -26075,7 +26136,7 @@ MenuPage Trainer::build_spawned_npc_anim_page(std::size_t idx) {
                 c = anim_custom_clip_input_;
             }
 
-            request_spawned_npc_anim_playback(idx, d, c);
+            request_spawned_npc_anim_playback(idx, target_handle, d, c);
         },
         "PLAY"));
 
@@ -26094,6 +26155,12 @@ MenuPage Trainer::build_spawned_npc_anim_favorites_page(std::size_t idx) {
     p.subtitle = "NPC FAVORITE ANIMATIONS";
     p.searchable = true;
 
+    const auto npc_snapshot = spawned_npcs_snapshot();
+    if (idx >= npc_snapshot.size()) return p;
+
+    const auto target_handle = npc_snapshot[idx].handle;
+    if (!target_handle.valid()) return p;
+
     for (const auto& preset : anims::kCuratedAnimPresets) {
         const bool is_fav =
             std::find(fav_ids.begin(), fav_ids.end(), preset.id) != fav_ids.end();
@@ -26103,11 +26170,12 @@ MenuPage Trainer::build_spawned_npc_anim_favorites_page(std::size_t idx) {
         MenuRow row = make_action(
             preset.display_name,
             std::string("Play on this NPC | Key: ") + preset.raw_key,
-            [this, idx, preset]() {
-                enqueue([this, idx, preset]() {
+            [this, idx, preset, target_handle]() {
+                enqueue([this, idx, preset, target_handle]() {
                     const auto spawned_npcs = spawned_npcs_snapshot();
-                    if (idx >= spawned_npcs.size()) {
-                        notify("Spawned NPC no longer exists");
+                    if (idx >= spawned_npcs.size() ||
+                        !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+                        notify("Spawned NPC changed; select it again");
                         return;
                     }
 
@@ -26182,15 +26250,22 @@ MenuPage Trainer::build_spawned_npc_anim_all_page(std::size_t idx) {
     p.subtitle = "ALL NPC ANIMATIONS";
     p.searchable = true;
 
+    const auto npc_snapshot = spawned_npcs_snapshot();
+    if (idx >= npc_snapshot.size()) return p;
+
+    const auto target_handle = npc_snapshot[idx].handle;
+    if (!target_handle.valid()) return p;
+
     for (const auto& preset : anims::kCuratedAnimPresets) {
         MenuRow row = make_action(
             preset.display_name,
             std::string("Play on this NPC | Key: ") + preset.raw_key,
-            [this, idx, preset]() {
-                enqueue([this, idx, preset]() {
+            [this, idx, preset, target_handle]() {
+                enqueue([this, idx, preset, target_handle]() {
                 const auto spawned_npcs = spawned_npcs_snapshot();
-                if (idx >= spawned_npcs.size()) {
-                    notify("Spawned NPC no longer exists");
+                if (idx >= spawned_npcs.size() ||
+                    !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+                    notify("Spawned NPC changed; select it again");
                     return;
                 }
 
@@ -26269,17 +26344,24 @@ MenuPage Trainer::build_spawned_npc_anim_category_page(
     p.subtitle = cat ? cat->subtitle : "NPC ANIMATIONS";
     p.searchable = true;
 
+    const auto npc_snapshot = spawned_npcs_snapshot();
+    if (idx >= npc_snapshot.size()) return p;
+
+    const auto target_handle = npc_snapshot[idx].handle;
+    if (!target_handle.valid()) return p;
+
     for (const auto& preset : anims::kCuratedAnimPresets) {
         if (category_id != preset.category_id) continue;
 
         MenuRow row = make_action(
             preset.display_name,
             std::string("Play on this NPC | Key: ") + preset.raw_key,
-            [this, idx, preset]() {
-                enqueue([this, idx, preset]() {
+            [this, idx, preset, target_handle]() {
+                enqueue([this, idx, preset, target_handle]() {
                     const auto spawned_npcs = spawned_npcs_snapshot();
-                    if (idx >= spawned_npcs.size()) {
-                        notify("Spawned NPC no longer exists");
+                    if (idx >= spawned_npcs.size() ||
+                        !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+                        notify("Spawned NPC changed; select it again");
                         return;
                     }
 
@@ -26486,14 +26568,21 @@ MenuPage Trainer::build_spawned_npc_anim_custom_page(std::size_t idx) {
     p.subtitle = "NPC CUSTOM STREAMED PACKS";
     p.searchable = true;
 
+    const auto npc_snapshot = spawned_npcs_snapshot();
+    if (idx >= npc_snapshot.size()) return p;
+
+    const auto target_handle = npc_snapshot[idx].handle;
+    if (!target_handle.valid()) return p;
+
     p.rows.push_back(make_action(
         "Stop Animation / Clear Tasks",
         "Stops the active scripted animation on this spawned NPC.",
-        [this, idx]() {
-            enqueue([this, idx]() {
+        [this, idx, target_handle]() {
+            enqueue([this, idx, target_handle]() {
                 const auto spawned_npcs = spawned_npcs_snapshot();
-                if (idx >= spawned_npcs.size()) {
-                    notify("Spawned NPC no longer exists");
+                if (idx >= spawned_npcs.size() ||
+                    !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+                    notify("Spawned NPC changed; select it again");
                     return;
                 }
 
@@ -26716,14 +26805,21 @@ MenuPage Trainer::build_spawned_npc_anim_zcd_page(
             : "NPC CUSTOM CLIP DICT";
     p.searchable = true;
 
+    const auto npc_snapshot = spawned_npcs_snapshot();
+    if (idx >= npc_snapshot.size()) return p;
+
+    const auto target_handle = npc_snapshot[idx].handle;
+    if (!target_handle.valid()) return p;
+
     p.rows.push_back(make_action(
         "Stop Animation / Clear Tasks",
         "Stops the active scripted animation on this spawned NPC.",
-        [this, idx]() {
-            enqueue([this, idx]() {
+        [this, idx, target_handle]() {
+            enqueue([this, idx, target_handle]() {
                 const auto spawned_npcs = spawned_npcs_snapshot();
-                if (idx >= spawned_npcs.size()) {
-                    notify("Spawned NPC no longer exists");
+                if (idx >= spawned_npcs.size() ||
+                    !handles_equal(spawned_npcs[idx].handle, target_handle)) {
+                    notify("Spawned NPC changed; select it again");
                     return;
                 }
 
@@ -26779,14 +26875,14 @@ MenuPage Trainer::build_spawned_npc_anim_zcd_page(
             clip_label,
             "Play on this NPC. Clip hash " + format_hash32(clip.hash32) +
                 "  duration " + std::to_string(clip.duration) + "s",
-            [this, idx, dict_key, clip_key, clip_label]() {
+            [this, idx, target_handle, dict_key, clip_key, clip_label]() {
                 {
-                    std::lock_guard<std::mutex> lk(state_mutex_);
-                    anim_last_played_label_ = dict_key + " / " + clip_label;
+                   std::lock_guard<std::mutex> lk(state_mutex_);
+                   anim_last_played_label_ = dict_key + " / " + clip_label;
                 }
 
                 request_spawned_npc_anim_playback(
-                    idx, dict_key, clip_key);
+                idx, target_handle, dict_key, clip_key);
             },
             "PLAY"));
     }

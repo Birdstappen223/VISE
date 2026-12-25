@@ -1409,11 +1409,14 @@ private:
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
     void prune_invalid_spawned_npcs();
-    void delete_spawned_npc(std::size_t idx);
+    void delete_spawned_npc(std::size_t idx, vise::NativeHandle target_handle);
     MenuPage build_spawned_npc_page(std::size_t idx);
     MenuPage build_spawned_npc_outfit_page(std::size_t idx);
-    void remove_spawned_npc_wardrobe_tag(std::size_t idx, uint32_t tag_hash,
-                                         const std::string& label = {});
+    void remove_spawned_npc_wardrobe_tag(
+        std::size_t idx,
+        vise::NativeHandle target_handle,
+        uint32_t tag_hash,
+        const std::string& label = {});
     void delete_all_spawned_npcs();
     void advance_npc_spawn(vise::NativeHandle ped, double dt);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
@@ -1561,8 +1564,9 @@ private:
     MenuPage build_spawned_npc_anim_category_page(
         std::size_t idx,
         const std::string& category_id);
-        void request_spawned_npc_anim_playback(
+    void request_spawned_npc_anim_playback(
         std::size_t idx,
+        vise::NativeHandle target_handle,
         const std::string& dict_input,
         const std::string& clip_input);
 
