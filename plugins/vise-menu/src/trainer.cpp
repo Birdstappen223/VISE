@@ -1615,6 +1615,7 @@ void Trainer::on_script_tick(double dt_seconds) {
         if (bg_task_retired) {
             expire_pending(pending_bg_spawn_, BodyguardSpawnPhase::Idle);
         }
+        advance_npc_spawn({}, safe_dt);
         perf_profiler_.record_section(PerfSection::TotalTick, elapsed_ms_since(tick_start));
         const PerfProfilerSnapshot ps = perf_profiler_.snapshot();
         std::lock_guard<std::mutex> hlk(hud_mutex_);
@@ -6385,6 +6386,23 @@ void Trainer::park_live_async_tasks() noexcept {
     (void)scarlett::retire_async_entity_task(pending_npc_spawn_.spawn_task);
     (void)scarlett::retire_async_entity_task(pending_bg_spawn_.spawn_task);
     (void)scarlett::retire_async_entity_task(pending_wardrobe_op_.give_task);
+    chaos_retire_gives();
+}
+
+bool Trainer::has_pinned_async_tasks() const noexcept {
+    return scarlett::async_entity_task_pinned(vehicle_spawn_task_) ||
+           scarlett::async_entity_task_pinned(cannon_spawn_task_) ||
+           scarlett::async_entity_task_pinned(pending_weapon_.give_task) ||
+           scarlett::async_entity_task_pinned(pending_obj_spawn_.spawn_task) ||
+           scarlett::async_entity_task_pinned(pending_ped_morph_.spawn_task) ||
+           scarlett::async_entity_task_pinned(pending_npc_spawn_.spawn_task) ||
+           scarlett::async_entity_task_pinned(pending_bg_spawn_.spawn_task) ||
+           scarlett::async_entity_task_pinned(pending_wardrobe_op_.give_task) ||
+           hover_preview_.has_pinned_task() ||
+           std::any_of(chaos_gives_.begin(), chaos_gives_.end(),
+               [](const scarlett::AsyncEntityTask& task) {
+                   return scarlett::async_entity_task_pinned(task);
+               });
 }
 
 void Trainer::defer_outfit_collection_release(uint32_t handle) {
@@ -7484,6 +7502,11 @@ void Trainer::delete_all_spawned_npcs() {
         if (pending_outfit_strip_.phase == OutfitStripPhase::WaitingRequest &&
             pending_outfit_strip_.target_is_spawned_npc) {
             notify("Wait for the NPC outfit request to finish before deleting all");
+            return;
+        }
+
+        if (pending_npc_spawn_.phase != NpcSpawnPhase::Idle) {
+            notify("Wait for the NPC spawn to finish before deleting all");
             return;
         }
 
@@ -9409,6 +9432,7 @@ void Trainer::shutdown_restore() {
     shutting_down_.store(true, std::memory_order_release);
     unsubscribe_custom_anim_events();
     park_live_async_tasks();
+    hover_preview_.shutdown(inv_);
     if (inv_.ready()) {
         if (animal_task_held_) {
             const vise::NativeHandle animal_ped = get_player_ped();
@@ -9420,7 +9444,6 @@ void Trainer::shutdown_restore() {
         scarlett::poll_retired_async_tasks(inv_);
         flush_deferred_outfit_collections();
     }
-    hover_preview_.shutdown(inv_);
     freecam_sdl3_pad_.shutdown();
     clear_crash_guard();
     {
@@ -21345,7 +21368,11 @@ void Trainer::advance_npc_spawn(vise::NativeHandle ped, double dt) {
             return;
         }
 
-        const auto cur_ped = ped.valid() ? ped : get_player_ped();
+        if (!ped.valid()) {
+            return;
+        }
+
+        const auto cur_ped = ped;
         const auto cur_pos = inv_.call<vise::Vec3>(
             natives::hash::GET_ENTITY_COORDS, cur_ped, true);
         const float cur_hdg = inv_.call<float>(
@@ -22611,6 +22638,9 @@ void Trainer::advance_outfit_strip(vise::NativeHandle ped, double dt) {
         log(VISE_LOG_WARN, timed_out
             ? "[wardrobe] outfit request timed out; collection released"
             : "[wardrobe] outfit request dropped; ped gone");
+        if (pending_outfit_strip_.target_is_spawned_npc) {
+            notify(std::string("NPC outfit removal failed: ") + pending_outfit_strip_.label);
+        }
         release_pending_outfit_strip();
         return;
     }
@@ -22636,6 +22666,13 @@ void Trainer::advance_outfit_strip(vise::NativeHandle ped, double dt) {
     log(VISE_LOG_INFO, applied
         ? "[wardrobe] outfit request applied"
         : "[wardrobe] outfit request loaded but apply returned 0");
+
+    if (pending_outfit_strip_.target_is_spawned_npc) {
+        notify(applied
+            ? std::string("NPC outfit stripped: ") + pending_outfit_strip_.label
+            : std::string("NPC outfit removal failed: ") + pending_outfit_strip_.label);
+    }
+
     release_pending_outfit_strip();
 }
 
@@ -23097,6 +23134,11 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
             return;
         }
 
+        if (pending_outfit_strip_.phase != OutfitStripPhase::Idle) {
+            notify("Another outfit request is still pending");
+            return;
+        }
+
         const uint32_t protag = scarlett::resolve_ped_perschar_hash(inv_, ped);
         if (protag != live_dressed_protag_) {
             live_dressed_items_.clear();
@@ -23168,13 +23210,6 @@ void Trainer::remove_wardrobe_tag(uint32_t tag_hash, const std::string& label) {
             stripped.applied ? 1 : 0,
             stripped.request_pending ? 1 : 0);
         if (stripped.request_pending) {
-            if (pending_outfit_strip_.phase != OutfitStripPhase::Idle) {
-                inv_.call<void>(
-                    natives::hash::RELEASE_OUTFIT_COLLECTION,
-                    stripped.collection);
-                notify("Another outfit request is still pending");
-                return;
-            }
 
             pending_outfit_strip_.phase = OutfitStripPhase::WaitingRequest;
             pending_outfit_strip_.collection = stripped.collection;
@@ -23264,12 +23299,15 @@ void Trainer::remove_spawned_npc_wardrobe_tag(
             pending_outfit_strip_.collection = stripped.collection;
             pending_outfit_strip_.ped = target;
             pending_outfit_strip_.target_is_spawned_npc = true;
+            pending_outfit_strip_.label = resolved;
             pending_outfit_strip_.request_lo = stripped.request_lo;
             pending_outfit_strip_.request_hi = stripped.request_hi;
             pending_outfit_strip_.elapsed_sec = 0.0;
         }
 
-        if (stripped.removed > 0u || stripped.knocked_props) {
+        if (stripped.request_pending) {
+            notify("NPC outfit removal queued: " + resolved);
+        } else if (stripped.removed > 0u || stripped.knocked_props) {
             notify("NPC outfit stripped: " + resolved);
         } else {
             notify("No matching outfit items found: " + resolved);

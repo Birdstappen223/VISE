@@ -544,6 +544,7 @@ public:
 
     // Restores temporary player/entity/world states cleanly on unload.
     void shutdown_restore();
+    [[nodiscard]] bool has_pinned_async_tasks() const noexcept;
 
     // Thread-safe page builder invoked by MenuUi on the overlay render thread.
     [[nodiscard]] MenuPage build_page(const std::string& menu_id);
@@ -1220,6 +1221,7 @@ private:
         uint32_t collection = kInvalidOutfitCollection;
         vise::NativeHandle ped{};
         bool target_is_spawned_npc = false;
+        std::string label;
         uint64_t request_lo = 0u;
         uint32_t request_hi = 0u;
         double elapsed_sec = 0.0;

@@ -2031,7 +2031,7 @@ Core::Plugin::Plugin(Core& core) noexcept
            register_hud, unregister_hud, register_key, unregister_key,
            register_pause_entry, unregister_pause_entry,
            set_pause_page_active, return_to_pause_entry,
-           register_hook, unregister_hook, read_log}
+           register_hook, unregister_hook, read_log, request_module_retention}
 {
     core_.plugin_objects_.fetch_add(1u, std::memory_order_acq_rel);
 }
@@ -2214,6 +2214,19 @@ bool Core::Plugin::faulted() const noexcept
 bool Core::Plugin::used_hooks() const noexcept
 {
     return used_hooks_.load(std::memory_order_acquire);
+}
+
+bool Core::Plugin::requires_module_retention() const noexcept
+{
+    return requires_module_retention_.load(std::memory_order_acquire);
+}
+
+void VISE_CALL Core::Plugin::request_module_retention(void* ctx) noexcept
+{
+    if (!ctx)
+        return;
+    auto& plugin = *static_cast<Plugin*>(ctx);
+    plugin.requires_module_retention_.store(true, std::memory_order_release);
 }
 
 void VISE_CALL Core::Plugin::log(void* ctx, vise_log_level_t level, vise_str_view_t message) noexcept

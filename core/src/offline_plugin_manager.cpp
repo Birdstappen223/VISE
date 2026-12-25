@@ -673,7 +673,9 @@ void PluginManager::poll(Clock::time_point now)
 
 void PluginManager::release_generation(std::unique_ptr<Generation> generation) noexcept
 {
-    if (!generation || !(generation->session.faulted() || generation->session.used_hooks()))
+    if (!generation || !(generation->session.faulted() ||
+                         generation->session.used_hooks() ||
+                         generation->session.requires_module_retention()))
         return;
 
     // A quarantined module may have left native threads or callbacks behind,

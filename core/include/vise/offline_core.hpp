@@ -219,6 +219,7 @@ public:
         // game may be inside one of its detours at any moment, also after the
         // hook is removed, so its module has to stay loaded.
         bool used_hooks() const noexcept;
+        bool requires_module_retention() const noexcept;
 
     private:
         friend class Core;
@@ -270,6 +271,7 @@ public:
         static vise_status_t VISE_CALL unregister_hook(void*, vise_handle_t) noexcept;
         static vise_status_t VISE_CALL read_log(void*, uint64_t, vise_log_line_fn, void*,
                                                 uint64_t*) noexcept;
+        static void VISE_CALL request_module_retention(void*) noexcept;
 
         Core& core_;
         const vise_host_api_v1 api_;
@@ -279,6 +281,7 @@ public:
         vise_plugin_shutdown_fn shutdown_ = nullptr;
         std::atomic<State> state_{State::stopped};
         std::atomic<bool> used_hooks_{false};
+        std::atomic<bool> requires_module_retention_{false};
         uint32_t active_callback_depth_ = 0u;
         uint32_t async_inflight_ = 0u; // HUD/key callbacks running; guarded by async_inflight_mutex_
     };

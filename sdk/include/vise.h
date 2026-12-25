@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 10
+#define VISE_ABI_MINOR 11
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -618,6 +618,9 @@ typedef struct vise_host_api_v1 {
         vise_log_line_fn fn,
         void *user,
         uint64_t *out_last_sequence);
+
+    /* Request that the host keep this plugin module loaded after shutdown. */
+    void (VISE_CALL *request_module_retention)(void *ctx);
 } vise_host_api_v1;
 
 /* Pose FK override service (not a vise_host_api_v1 slot). The Luau plugin

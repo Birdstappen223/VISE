@@ -4915,6 +4915,16 @@ void poll_retired_async_tasks(const natives::Invoker& inv) noexcept {
     }
 }
 
+bool has_retired_async_tasks() noexcept {
+    const auto& retired = retired_async_tasks();
+    for (const AsyncEntityTask& slot : retired) {
+        if (async_entity_task_pinned(slot)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Story Character Inventory Wardrobe (MIT credit: ACDevkit/Kerosene)
 // ---------------------------------------------------------------------------

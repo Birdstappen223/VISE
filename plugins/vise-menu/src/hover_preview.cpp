@@ -660,5 +660,7 @@ HoverPreview::DebugState HoverPreview::debug_state() const noexcept {
         reapply_count_,
     };
 }
-
+bool HoverPreview::has_pinned_task() const noexcept {
+    return scarlett::async_entity_task_pinned(task_);
+}
 } // namespace vise_menu
